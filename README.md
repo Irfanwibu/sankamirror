@@ -14,6 +14,9 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 
 1. Download `SankaMirror.apk` di HP, buka file-nya, izinkan install dari sumber ini kalau diminta.
 2. Buka SankaMirror, izinkan mikrofon (buat audio internal) dan notifikasi.
+3. Kalau muncul tombol **"Izinkan jalan di latar belakang (anti putus)"**, tekan dan
+   izinkan — HyperOS suka membunuh aplikasi latar belakang, ini mencegah mirror
+   putus sendiri di tengah jalan.
 
 ## Cara pakai
 
@@ -53,7 +56,15 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 ## Teknis
 
 - Android native (Java), MediaProjection + MediaCodec H.264 hardware encode,
-  AudioPlaybackCapture, PCM 48kHz stereo 16-bit (~1,54 Mbps).
+  AudioPlaybackCapture (usage MEDIA/GAME/UNKNOWN saja, yang resmi diizinkan),
+  PCM 16-bit dengan tangga fallback format 48kHz stereo → 44,1kHz stereo →
+  48kHz mono → 44,1kHz mono. Status audio (tahap init, format terpilih, error
+  persis, jumlah restart, chunk, level dB) tampil di aplikasi.
+- Anti putus: foreground service + partial wake lock + WiFi lock low-latency,
+  keepalive WebSocket dua arah, antrean kirim terbatas (viewer lambat =
+  frame dibuang, koneksi tidak diputus), satu viewer (tab baru menggantikan
+  tab lama), reconnect viewer dengan backoff + minta keyframe + config
+  video/audio dikirim ulang, jadi gambar+suara pulih tanpa restart aplikasi.
 - Server HTTP/WebSocket tertanam di aplikasi (port 8080), menyajikan viewer +
   decoder Broadway.js dari assets (tanpa CDN, jalan offline di jaringan lokal).
   Encoder dipaksa profil H.264 Baseline supaya decoder software sanggup.

@@ -45,11 +45,11 @@
 <!-- Decoder H.264 software Broadway.js (WASM), cara yang sama dengan ws-scrcpy.
      Jalan di HTTP lokal biasa di Chrome maupun Safari: tidak butuh secure
      context (WebCodecs) dan tidak butuh MSE. Lisensi: LICENSE-broadway.txt -->
-<script src="Decoder.js?v=104"></script>
-<script src="YUVCanvas.js?v=104"></script>
-<script src="Player.js?v=104"></script>
+<script src="Decoder.js?v=105"></script>
+<script src="YUVCanvas.js?v=105"></script>
+<script src="Player.js?v=105"></script>
 <script>
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 const statsEl = document.getElementById('stats');
 const errEl = document.getElementById('err');
 const diagEl = document.getElementById('diag');
@@ -66,7 +66,7 @@ let lastStats = performance.now(), lastDecodeErr = '';
 let curW = 0, curH = 0;
 
 // ---------- Broadway player (decode di worker, render YUV WebGL) ----------
-const player = new Player({ useWorker: true, workerFile: 'Decoder.js?v=104', webgl: 'auto' });
+const player = new Player({ useWorker: true, workerFile: 'Decoder.js?v=105', webgl: 'auto' });
 document.getElementById('wrap').appendChild(player.canvas);
 player.onPictureDecoded = function (buffer, width, height) {
   renderedTotal++; framesWindow++;
@@ -137,7 +137,11 @@ function onVideoConfig(cfg) {
     needKey = true; // resolusi/orientasi berubah: tunggu keyframe bersih
   }
 }
-function onAudioConfig(cfg) { aCfg = cfg; }
+function onAudioConfig(cfg) {
+  const changed = !aCfg || aCfg.sampleRate !== cfg.sampleRate || aCfg.channels !== cfg.channels;
+  aCfg = cfg;
+  if (changed) { nextAudioTime = 0; audioScheduled = 0; }
+}
 
 function onVideoFrame(key, payload) {
   recvVideo++;
@@ -176,27 +180,30 @@ function onAudioFrame(payload) {
   lastAudioAt = performance.now();
   // RMS dari PCM, juga saat suara belum diaktifkan: buat diagnostik
   // "stream senyap dari HP" (game/app opt-out) vs tidak ada stream.
-  const frames = Math.floor(payload.length / 4);
+  const channels = (aCfg && aCfg.channels) || 2;
+  const bytesPerFrame = 2 * channels;
+  const frames = Math.floor(payload.length / bytesPerFrame);
   if (frames > 0) {
-    const view = new DataView(payload.buffer, payload.byteOffset, frames * 4);
+    const view = new DataView(payload.buffer, payload.byteOffset, frames * bytesPerFrame);
     let sumSq = 0;
-    for (let i = 0; i < frames * 2; i++) {
+    for (let i = 0; i < frames * channels; i++) {
       const v = view.getInt16(i * 2, true) / 32768;
       sumSq += v * v;
     }
-    const rms = Math.sqrt(sumSq / (frames * 2));
+    const rms = Math.sqrt(sumSq / (frames * channels));
     const db = rms < 0.00003 ? -90 : Math.round(20 * Math.log10(rms));
     audioRmsDb = Math.max(db, audioRmsDb - 3); // decay pelan biar terbaca
     if (db > -60) lastNonSilentAt = performance.now();
   }
   if (!soundOn || !audioCtx || frames === 0) return;
   const sr = (aCfg && aCfg.sampleRate) || 48000;
-  const buf = audioCtx.createBuffer(2, frames, sr);
-  const view = new DataView(payload.buffer, payload.byteOffset, frames * 4);
-  const left = buf.getChannelData(0), right = buf.getChannelData(1);
-  for (let i = 0; i < frames; i++) {
-    left[i] = view.getInt16(i * 4, true) / 32768;
-    right[i] = view.getInt16(i * 4 + 2, true) / 32768;
+  const buf = audioCtx.createBuffer(channels, frames, sr);
+  const view = new DataView(payload.buffer, payload.byteOffset, frames * bytesPerFrame);
+  for (let ch = 0; ch < channels; ch++) {
+    const out = buf.getChannelData(ch);
+    for (let i = 0; i < frames; i++) {
+      out[i] = view.getInt16((i * channels + ch) * 2, true) / 32768;
+    }
   }
   const now = audioCtx.currentTime;
   if (nextAudioTime < now + 0.03) {
@@ -247,6 +254,7 @@ function connect() {
       }
     }, 5000);
     needKey = true;
+    nextAudioTime = 0; audioScheduled = 0;
     if (!audioStartedAt) audioStartedAt = performance.now();
     if (reconnects > 0) errEl.textContent = 'sambungan pulih setelah ' + reconnects +
       'x putus (terakhir: ' + lastClose + ')';
@@ -302,7 +310,7 @@ setInterval(() => {
     ' | terima V' + recvVideo + ' A' + recvAudio +
     ' | tampil ' + renderedTotal + ' | buang ' + dropped +
     ' | antre ' + Math.max(0, sentToDecoder - renderedTotal) +
-    ' | audio PCM ' + ((aCfg && aCfg.sampleRate) || 48000) + 'Hz' +
+    ' | audio PCM ' + ((aCfg && aCfg.sampleRate) || 48000) + 'Hz/' + ((aCfg && aCfg.channels) || 2) + 'ch' +
     ' buffer ' + (audioCtx && soundOn
       ? Math.max(0, Math.round((nextAudioTime - audioCtx.currentTime) * 1000)) : 0) + 'ms' +
     ' underrun ' + audioUnderruns + ' resync ' + audioResyncs +

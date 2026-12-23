@@ -38,6 +38,6 @@ fi
 "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
   --key-pass pass:android --out "$OUT" build/aligned.apk
 "$BT/apksigner" verify "$OUT"
-"$BT/aapt2" dump badging "$OUT" | head -5
+"$BT/aapt2" dump badging "$OUT" | head -5 || true
 ls -lh "$OUT"
 echo "OK: $OUT"

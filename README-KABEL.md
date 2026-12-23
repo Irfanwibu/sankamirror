@@ -12,17 +12,23 @@ membawa jalur mirror-nya saja, tidak mengganggu koneksi internet.
    nyalakan **Debugging USB**.
 3. Siapkan **kabel USB data** (kabel cas saja tidak bisa dipakai).
 
-## Cara pakai tiap kali mirror
+## Cara pakai
 
 1. Di HP: buka **SankaMirror**, tekan **MULAI MIRROR**, izinkan perekaman layar.
 2. Colok kabel USB dari HP ke Mac.
-3. Di Mac: klik dua kali **MirrorKabel.command**.
+3. Di Mac: klik dua kali **MirrorKabel.command** — **sekali saja**, lalu
+   biarkan jendelanya terbuka.
    - Pertama kali, script download adb resmi Google otomatis
      (masuk folder `~/SankaMirror-tools`), berikutnya langsung jalan.
    - Kalau di HP muncul popup "Izinkan debugging USB?", ketuk
      **IZINKAN**, centang **Selalu izinkan dari komputer ini**.
 4. Chrome terbuka sendiri ke `http://localhost:8080` — gambar mirror muncul.
-5. Selesai mirror: tekan **Ctrl+C** di jendela script untuk memutus jalur kabel.
+5. **Kabel dicabut lalu dicolok lagi? Tidak perlu apa-apa.** Script ini
+   penjaga (watchdog): dia mendeteksi HP hilang, menunggu, lalu memasang
+   ulang jalur kabel sendiri begitu HP tersambung lagi. Tab mirror di
+   browser jangan ditutup — gambar dan suara pulih sendiri dalam beberapa
+   detik, tanpa menjalankan ulang script dan tanpa restart aplikasi.
+6. Selesai mirror: tekan **Ctrl+C** di jendela script untuk memutus jalur kabel.
 
 Catatan: jendela script jangan ditutup selama mirror jalan.
 

@@ -7,6 +7,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -29,6 +32,7 @@ public class MainActivity extends Activity {
     private TextView statusText;
     private TextView urlText;
     private Button toggleButton;
+    private Button batteryButton;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
         @Override public void run() {
@@ -71,6 +75,18 @@ public class MainActivity extends Activity {
         });
         root.addView(toggleButton);
 
+        batteryButton = new Button(this);
+        batteryButton.setText("Izinkan jalan di latar belakang (anti putus)");
+        batteryButton.setTextSize(15);
+        LinearLayout.LayoutParams bb = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        bb.topMargin = dp(12);
+        batteryButton.setLayoutParams(bb);
+        batteryButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { requestBatteryExemption(); }
+        });
+        root.addView(batteryButton);
+
         statusText = text("", 16, Color.WHITE);
         statusText.setPadding(0, dp(20), 0, 0);
         root.addView(statusText);
@@ -93,6 +109,26 @@ public class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
         refreshUi();
+    }
+
+    private boolean batteryExempt() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void requestBatteryExemption() {
+        try {
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "Buka Pengaturan > Baterai > SankaMirror > "
+                        + "Tidak dibatasi", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
@@ -191,6 +227,9 @@ public class MainActivity extends Activity {
         if (toggleButton == null) return;
         boolean running = MirrorService.isRunning();
         toggleButton.setText(running ? "STOP MIRROR" : "MULAI MIRROR");
+        // HyperOS suka membunuh service di latar belakang: tanpa pengecualian
+        // baterai mirror bisa putus sendiri. Tombol hilang setelah diizinkan.
+        batteryButton.setVisibility(batteryExempt() ? View.GONE : View.VISIBLE);
         if (running) {
             String err = MirrorService.getLastError();
             statusText.setText("Mirror jalan. Buka alamat ini di Chrome Mac:\n"
@@ -198,8 +237,12 @@ public class MainActivity extends Activity {
                     + " | Encoder: " + MirrorService.getEncoderState()
                     + " | Frame terkirim: " + MirrorService.getFramesSent()
                     + "\nAudio: " + MirrorService.getAudioState()
+                    + " | format " + MirrorService.getAudioFormatDesc()
                     + " | level " + MirrorService.getAudioRmsDb() + " dB"
                     + " | chunk " + MirrorService.getAudioChunks()
+                    + " | restart " + MirrorService.getAudioRestarts()
+                    + (MirrorService.getAudioError().isEmpty() ? ""
+                        : "\nError audio: " + MirrorService.getAudioError())
                     + "\nViewer putus: " + MirrorService.getDisconnectCount() + "x"
                     + (MirrorService.getLastDisconnect().isEmpty() ? ""
                         : " (" + MirrorService.getLastDisconnect() + ")")
