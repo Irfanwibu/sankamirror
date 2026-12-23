@@ -21,11 +21,14 @@ import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 import android.view.Surface;
 import android.view.WindowManager;
 
@@ -88,6 +91,10 @@ public class MirrorService extends Service {
     private int quality = 720;
     private int fps = 30;
     private int encW, encH;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Runnable orientationCheck;
 
     private final Set<Client> clients = Collections.newSetFromMap(new ConcurrentHashMap<Client, Boolean>());
     private volatile byte[] lastVideoConfigMsg;
@@ -156,6 +163,10 @@ public class MirrorService extends Service {
                 stopEverything();
                 stopSelf();
             }
+            // Android 14+: ukuran konten yang ditangkap berubah (mis. rotasi).
+            @Override public void onCapturedContentResize(int width, int height) {
+                scheduleOrientationCheck();
+            }
         }, null);
 
         computeSize();
@@ -167,6 +178,7 @@ public class MirrorService extends Service {
         startVideoThread();
         startAudio();
         startServer();
+        registerOrientationListener();
 
         running = true;
         url = "http://" + localIp() + ":" + PORT;
@@ -363,7 +375,6 @@ public class MirrorService extends Service {
     private void audioLoop() {
         byte[] pcm = new byte[4096];
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        long startNs = System.nanoTime();
         while (encoding && audioRecord != null && audioEncoder != null) {
             int read;
             try {
@@ -376,7 +387,7 @@ public class MirrorService extends Service {
                         ByteBuffer in = audioEncoder.getInputBuffer(inIdx);
                         in.clear();
                         in.put(pcm, 0, Math.min(read, in.capacity()));
-                        long pts = (System.nanoTime() - startNs) / 1000;
+                        long pts = System.nanoTime() / 1000; // jam monotonik yang sama dengan timestamp video
                         audioEncoder.queueInputBuffer(inIdx, 0,
                                 Math.min(read, in.capacity()), pts, 0);
                     }
@@ -407,6 +418,51 @@ public class MirrorService extends Service {
         }
     }
 
+    // ---------- auto-rotate: portrait <-> landscape (mis. Mobile Legends) ----------
+    private void registerOrientationListener() {
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int displayId) {}
+            @Override public void onDisplayRemoved(int displayId) {}
+            @Override public void onDisplayChanged(int displayId) {
+                if (displayId == Display.DEFAULT_DISPLAY) scheduleOrientationCheck();
+            }
+        };
+        displayManager.registerDisplayListener(displayListener, mainHandler);
+    }
+
+    private void scheduleOrientationCheck() {
+        if (orientationCheck != null) mainHandler.removeCallbacks(orientationCheck);
+        orientationCheck = new Runnable() {
+            @Override public void run() { checkOrientation(); }
+        };
+        // Debounce: rotasi memicu beberapa event beruntun.
+        mainHandler.postDelayed(orientationCheck, 400);
+    }
+
+    private void checkOrientation() {
+        if (!running || virtualDisplay == null) return;
+        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        Display display = wm.getDefaultDisplay();
+        int rotation = display.getRotation();
+        DisplayMetrics metrics = new DisplayMetrics();
+        display.getRealMetrics(metrics);
+        boolean landscape = rotation == Surface.ROTATION_90
+                || rotation == Surface.ROTATION_270
+                || metrics.widthPixels > metrics.heightPixels;
+        boolean encLandscape = encW > encH;
+        if (landscape == encLandscape) return;
+        int longSide = Math.max(metrics.widthPixels, metrics.heightPixels);
+        int shortSide = Math.min(metrics.widthPixels, metrics.heightPixels);
+        displayW = landscape ? longSide : shortSide;
+        displayH = landscape ? shortSide : longSide;
+        displayDpi = metrics.densityDpi;
+        Log.i(TAG, "orientation -> " + (landscape ? "landscape" : "portrait")
+                + " " + displayW + "x" + displayH);
+        encoderState = "rotasi ke " + (landscape ? "landscape" : "portrait") + "…";
+        reconfigure(quality, fps);
+    }
+
     // ---------- reconfigure quality/fps without restarting the app ----------
     private void reconfigure(final int newQuality, final int newFps) {
         new Thread(new Runnable() {
@@ -429,6 +485,8 @@ public class MirrorService extends Service {
                         lastVideoConfigMsg = null;
                         startVideoThread();
                         requestSyncFrame();
+                        encoderState = "jalan " + encW + "x" + encH + "@" + fps
+                                + (encW > encH ? " landscape" : " portrait");
                         Log.i(TAG, "reconfigured " + encW + "x" + encH + "@" + fps);
                     } catch (Exception e) {
                         lastError = "reconfigure: " + e;
@@ -781,6 +839,12 @@ public class MirrorService extends Service {
         if (!running && projection == null && serverSocket == null) return;
         running = false;
         encoding = false;
+        if (orientationCheck != null) mainHandler.removeCallbacks(orientationCheck);
+        if (displayManager != null && displayListener != null) {
+            try { displayManager.unregisterDisplayListener(displayListener); }
+            catch (Exception ignored) {}
+            displayListener = null;
+        }
         url = "";
         viewerCount = 0;
         encoderState = "mati";

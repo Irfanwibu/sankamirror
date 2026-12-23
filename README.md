@@ -2,7 +2,9 @@
 
 Mirror layar Android ke browser di jaringan lokal, pengganti scrcpy yang error.
 Video H.264 + audio internal AAC, delay rendah, kualitas 480p/720p/1080p dan 30/60 fps
-bisa diganti dari aplikasi atau dari halaman web tanpa restart.
+bisa diganti dari aplikasi atau dari halaman web tanpa restart. Rotasi otomatis:
+main game landscape (mis. Mobile Legends) mirror ikut landscape, balik portrait
+juga otomatis, tanpa reconnect.
 
 ## Download
 
@@ -36,18 +38,23 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 - Selama mirror jalan, Android menahan notifikasi melayang (heads-up) demi
   privasi screen-sharing — notifikasi lain tetap masuk ke panel, dan kembali
   normal setelah mirror berhenti. Aplikasi ini tidak menyentuh DND.
-- Viewer butuh Chrome (WebCodecs). Safari belum mendukung decode H.264 WebCodecs
-  sebaik Chrome; halaman akan menampilkan pesan kalau tidak didukung.
+- Viewer jalan di Chrome (dan browser MSE lain). Di alamat HTTP lokal WebCodecs
+  tidak tersedia (butuh secure context), jadi viewer otomatis memakai MSE;
+  WebCodecs dipakai hanya kalau halaman dibuka lewat HTTPS/localhost.
 
 ## Teknis
 
 - Android native (Java), MediaProjection + MediaCodec H.264 hardware encode,
   AudioPlaybackCapture + AAC 128 kbps.
-- Server HTTP/WebSocket tertanam di aplikasi (port 8080), viewer WebCodecs
-  `optimizeForLatency`, frame dibuang kalau decoder antre supaya delay tidak numpuk.
+- Server HTTP/WebSocket tertanam di aplikasi (port 8080). Viewer: MSE dengan
+  muxer fMP4 di halaman (jalan di HTTP lokal), atau WebCodecs
+  `optimizeForLatency` kalau secure context.
 - Min Android 10 (API 29), tanpa root.
 - Build: `./build.sh` (javac + d8 + aapt2, tanpa Gradle), APK ditandatangani debug key.
 
+Versi 1.0.2 — auto-rotate portrait/landscape; perbaikan layar hitam: WebCodecs tidak tersedia di HTTP lokal
+(bukan secure context) sehingga viewer sekarang memakai MSE; diagnostik
+terima/tampil selalu tampil di halaman web. 2026-12-23.
 Versi 1.0.1 — perbaikan bug WebSocket (header panjang frame >64KB rusak,
 viewer putus-menyambung ulang terus), notifikasi mirror dibuat terlihat,
 status viewer/encoder di aplikasi, detail error di halaman web. 2026-12-23.
