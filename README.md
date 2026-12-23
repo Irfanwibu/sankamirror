@@ -1,7 +1,7 @@
 # SankaMirror
 
 Mirror layar Android ke browser di jaringan lokal, pengganti scrcpy yang error.
-Video H.264 + audio internal AAC, delay rendah, kualitas 480p/720p/1080p dan 30/60 fps
+Video H.264 + audio internal PCM, delay rendah, kualitas 480p/720p/1080p dan 30/60 fps
 bisa diganti dari aplikasi atau dari halaman web tanpa restart. Rotasi otomatis:
 main game landscape (mis. Mobile Legends) mirror ikut landscape, balik portrait
 juga otomatis, tanpa reconnect.
@@ -31,8 +31,12 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 - **Hanya jaringan lokal.** Siapa pun di hotspot/WiFi yang sama bisa membuka alamat mirror.
   Jangan pakai di WiFi publik. Tidak ada server luar, tidak ada akun, tidak ada analitik.
 - **Audio internal bisa diblokir aplikasi sumber.** Android memberi hak ke tiap aplikasi
-  untuk menolak direkam audionya (AudioPlaybackCapture opt-out). Kalau TikTok/YouTube
-  suaranya tidak masuk tapi aplikasi lain masuk, itu aturan aplikasinya.
+  untuk menolak direkam audionya (AudioPlaybackCapture opt-out). Kalau suara game/aplikasi
+  tertentu tidak masuk tapi aplikasi lain masuk, itu aturan aplikasinya. scrcpy bisa
+  menangkapnya karena server scrcpy berjalan sebagai shell (uid 2000) dengan hak capture
+  output mix istimewa — aplikasi biasa seperti SankaMirror tidak punya hak itu dan tidak
+  bisa mendapatkannya tanpa root/ADB. Diagnostik di halaman web membedakan "audio senyap
+  dari HP" (stream jalan tapi isinya bisu = opt-out) vs tidak ada frame audio sama sekali.
 - **Layar hitam** di sebagian aplikasi (Netflix, perbankan, DRM) juga aturan Android.
 - 1080p 60fps butuh bandwidth hotspot besar; kalau patah-patah turun ke 720p 30fps.
 - Selama mirror jalan, Android menahan notifikasi melayang (heads-up) demi
@@ -49,16 +53,24 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 ## Teknis
 
 - Android native (Java), MediaProjection + MediaCodec H.264 hardware encode,
-  AudioPlaybackCapture + AAC 128 kbps.
+  AudioPlaybackCapture, PCM 48kHz stereo 16-bit (~1,54 Mbps).
 - Server HTTP/WebSocket tertanam di aplikasi (port 8080), menyajikan viewer +
   decoder Broadway.js dari assets (tanpa CDN, jalan offline di jaringan lokal).
   Encoder dipaksa profil H.264 Baseline supaya decoder software sanggup.
   Broadway.js: BSD-3-Clause + Apache-2.0 (assets/LICENSE-broadway.txt),
-  YUVCanvas: MIT (header di file). Audio AAC dibungkus ADTS dan di-decode
-  WebAudio di halaman.
+  YUVCanvas: MIT (header di file). Audio PCM dijadwalkan sebagai AudioBuffer
+  WebAudio dengan jitter buffer 280ms di halaman.
 - Min Android 10 (API 29), tanpa root.
 - Build: `./build.sh` (javac + d8 + aapt2, tanpa Gradle), APK ditandatangani debug key.
 
+Versi 1.0.4 — perbaikan audio: PCM mentah + jitter buffer (suara patah-patah
+hilang), thread audio dipisah dari flag video (dulu mati permanen saat rotasi
+landscape/ganti kualitas sehingga suara game hilang), capture semua usage yang
+bisa, restart otomatis saat AudioRecord error, diagnostik level audio (dB) di
+aplikasi dan web. Stabilitas koneksi: keepalive ping/pong dua arah, antrean
+kirim terbatas (viewer lambat: frame dibuang, bukan diputus), satu viewer
+(tab baru menggantikan tab lama), reconnect backoff + minta keyframe,
+diagnostik alasan/jumlah putus di aplikasi. 2026-12-23.
 Versi 1.0.3 — viewer ganti decoder software Broadway.js (WASM, jalur ws-scrcpy)
 supaya gambar tampil di HTTP lokal di Chrome maupun Safari; MSE/WebCodecs
 dihapus. Encoder Baseline, halaman no-store + versi tampil di diagnostik,

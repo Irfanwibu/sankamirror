@@ -59,7 +59,7 @@ public class MirrorService extends Service {
     public static final String EXTRA_QUALITY = "quality";
     public static final String EXTRA_FPS = "fps";
     private static final int PORT = 8080;
-    static final String VERSION = "1.0.3";
+    static final String VERSION = "1.0.4";
     private static final int NOTIF_ID = 42;
 
     private static volatile boolean running = false;
@@ -74,6 +74,12 @@ public class MirrorService extends Service {
     public static long getFramesSent() { return framesSent; }
     public static String getEncoderState() { return encoderState; }
     public static String getLastError() { return lastError; }
+    private static volatile int disconnectCount = 0;
+    private static volatile String lastDisconnect = "";
+    private static volatile long droppedSlow = 0;
+    public static int getDisconnectCount() { return disconnectCount; }
+    public static String getLastDisconnect() { return lastDisconnect; }
+    public static long getDroppedSlow() { return droppedSlow; }
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -81,8 +87,19 @@ public class MirrorService extends Service {
     private Thread videoThread;
     private volatile boolean encoding = false;
     private AudioRecord audioRecord;
-    private MediaCodec audioEncoder;
     private Thread audioThread;
+    // PENTING: flag audio TERPISAH dari `encoding` (video). reconfigure()
+    // (rotasi landscape game / ganti kualitas) mematikan encoding video
+    // sesaat; dulu audioLoop ikut kondisi itu sehingga thread audio mati
+    // permanen begitu masuk game landscape -> suara hilang. Sekarang audio
+    // hanya berhenti saat mirror benar-benar stop.
+    private volatile boolean audioRunning = false;
+    private static volatile String audioState = "mati";
+    private static volatile int audioRmsDb = -90;
+    private static volatile long audioChunks = 0;
+    public static String getAudioState() { return audioState; }
+    public static int getAudioRmsDb() { return audioRmsDb; }
+    public static long getAudioChunks() { return audioChunks; }
     private ServerSocket serverSocket;
     private Thread serverThread;
     private PowerManager.WakeLock wakeLock;
@@ -343,96 +360,119 @@ public class MirrorService extends Service {
         return out;
     }
 
-    private void startAudio() {
-        try {
-            AudioPlaybackCaptureConfiguration config =
-                    new AudioPlaybackCaptureConfiguration.Builder(projection)
-                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                            .build();
-            AudioFormat fmt = new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(48000)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                    .build();
-            int minBuf = AudioRecord.getMinBufferSize(48000,
-                    AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            audioRecord = new AudioRecord.Builder()
-                    .setAudioFormat(fmt)
-                    .setBufferSizeInBytes(Math.max(minBuf, 48000))
-                    .setAudioPlaybackCaptureConfig(config)
-                    .build();
-            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.w(TAG, "AudioRecord not initialized; video only");
-                audioRecord.release();
-                audioRecord = null;
-                return;
-            }
-            MediaFormat af = MediaFormat.createAudioFormat(
-                    MediaFormat.MIMETYPE_AUDIO_AAC, 48000, 2);
-            af.setInteger(MediaFormat.KEY_BIT_RATE, 128_000);
-            af.setInteger(MediaFormat.KEY_AAC_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-            af.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
-            audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
-            audioEncoder.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            audioEncoder.start();
-            audioRecord.startRecording();
-            audioThread = new Thread(new Runnable() {
-                @Override public void run() { audioLoop(); }
-            }, "sanka-audio");
-            audioThread.start();
-        } catch (Exception e) {
-            Log.w(TAG, "audio capture unavailable, video only", e);
-            audioRecord = null;
+    private AudioRecord createAudioRecord() {
+        AudioPlaybackCaptureConfiguration.Builder b =
+                new AudioPlaybackCaptureConfiguration.Builder(projection);
+        // Semua usage yang bisa ditangkap. Android resmi hanya mengizinkan
+        // MEDIA/GAME/UNKNOWN untuk AudioPlaybackCapture; usage lain dicoba
+        // satu-satu dan diabaikan kalau ditolak, supaya tidak menggagalkan
+        // capture. Aplikasi sumber tetap bisa opt-out per aplikasi
+        // (allowAudioPlaybackCapture=false) — itu tidak bisa ditembus app
+        // biasa; scrcpy bisa karena servernya jalan sebagai shell (uid 2000)
+        // dengan capture output mix istimewa.
+        int[] usages = {
+                AudioAttributes.USAGE_MEDIA,
+                AudioAttributes.USAGE_GAME,
+                AudioAttributes.USAGE_UNKNOWN,
+                AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,
+                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+                AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                AudioAttributes.USAGE_ALARM,
+                AudioAttributes.USAGE_NOTIFICATION,
+                AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+                AudioAttributes.USAGE_NOTIFICATION_EVENT,
+        };
+        for (int u : usages) {
+            try { b.addMatchingUsage(u); } catch (Exception ignored) {}
         }
+        AudioFormat fmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(48000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build();
+        int minBuf = AudioRecord.getMinBufferSize(48000,
+                AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioRecord rec = new AudioRecord.Builder()
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(Math.max(minBuf, 48000 * 4))
+                .setAudioPlaybackCaptureConfig(b.build())
+                .build();
+        if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+            rec.release();
+            return null;
+        }
+        return rec;
+    }
+
+    private void startAudio() {
+        // PCM mentah 48kHz stereo 16-bit (~1,54 Mbps): tanpa encode AAC dan
+        // tanpa decodeAudioData per batch kecil di browser, yang dulu bikin
+        // suara patah-patah. Viewer menjadwalkan chunk PCM dengan jitter
+        // buffer 250-300ms.
+        String json = "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}";
+        lastAudioConfigMsg = jsonMsg(3, json);
+        broadcast(lastAudioConfigMsg);
+        audioRunning = true;
+        audioState = "mulai…";
+        audioThread = new Thread(new Runnable() {
+            @Override public void run() { audioLoop(); }
+        }, "sanka-audio");
+        audioThread.start();
     }
 
     private void audioLoop() {
-        byte[] pcm = new byte[4096];
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (encoding && audioRecord != null && audioEncoder != null) {
-            int read;
+        // 3840 byte = 20ms PCM 48kHz stereo 16-bit.
+        byte[] pcm = new byte[3840];
+        int restarts = 0;
+        while (audioRunning) {
             try {
-                read = audioRecord.read(pcm, 0, pcm.length);
-            } catch (Exception e) { break; }
-            if (read > 0) {
-                try {
-                    int inIdx = audioEncoder.dequeueInputBuffer(10_000);
-                    if (inIdx >= 0) {
-                        ByteBuffer in = audioEncoder.getInputBuffer(inIdx);
-                        in.clear();
-                        in.put(pcm, 0, Math.min(read, in.capacity()));
-                        long pts = System.nanoTime() / 1000; // jam monotonik yang sama dengan timestamp video
-                        audioEncoder.queueInputBuffer(inIdx, 0,
-                                Math.min(read, in.capacity()), pts, 0);
+                if (audioRecord == null) {
+                    audioRecord = createAudioRecord();
+                    if (audioRecord == null) throw new IllegalStateException("AudioRecord tidak init");
+                    audioRecord.startRecording();
+                    if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                        throw new IllegalStateException("AudioRecord tidak merekam");
                     }
-                } catch (Exception e) { break; }
-            }
-            try {
-                int outIdx;
-                while ((outIdx = audioEncoder.dequeueOutputBuffer(info, 0)) >= 0) {
-                    ByteBuffer out = audioEncoder.getOutputBuffer(outIdx);
-                    if (out != null && info.size > 0) {
-                        byte[] data = new byte[info.size];
-                        out.position(info.offset);
-                        out.limit(info.offset + info.size);
-                        out.get(data);
-                        if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                            String json = "{\"codec\":\"mp4a.40.2\",\"sampleRate\":48000,"
-                                    + "\"channels\":2,\"description\":\""
-                                    + Base64.encodeToString(data, Base64.NO_WRAP) + "\"}";
-                            lastAudioConfigMsg = jsonMsg(3, json);
-                            broadcast(lastAudioConfigMsg);
-                        } else {
-                            broadcast(frameMsg(4, 0, info.presentationTimeUs, data));
-                        }
-                    }
-                    audioEncoder.releaseOutputBuffer(outIdx, false);
+                    audioState = "jalan PCM 48kHz";
+                    restarts = 0;
+                    Log.i(TAG, "audio capture started (PCM)");
                 }
-            } catch (Exception e) { break; }
+                int read = audioRecord.read(pcm, 0, pcm.length);
+                if (read > 0) {
+                    // RMS buat diagnostik: bedakan stream senyap (game/app
+                    // opt-out) vs tidak ada stream sama sekali.
+                    long sumSq = 0;
+                    int samples = read / 2;
+                    for (int i = 0; i + 1 < read; i += 2) {
+                        int v = (pcm[i] & 0xFF) | (pcm[i + 1] << 8);
+                        sumSq += (long) v * v;
+                    }
+                    double rms = samples > 0 ? Math.sqrt((double) sumSq / samples) : 0;
+                    audioRmsDb = rms < 1 ? -90 : (int) Math.round(20 * Math.log10(rms / 32768.0));
+                    audioChunks++;
+                    byte[] data = new byte[read];
+                    System.arraycopy(pcm, 0, data, 0, read);
+                    broadcast(frameMsg(4, 0, System.nanoTime() / 1000, data));
+                } else if (read < 0) {
+                    throw new IllegalStateException("AudioRecord.read=" + read);
+                }
+            } catch (Exception e) {
+                if (!audioRunning) break;
+                restarts++;
+                audioState = "error, restart #" + restarts + ": " + e.getMessage();
+                lastError = "audio: " + e;
+                Log.w(TAG, "audio capture error, restarting", e);
+                if (audioRecord != null) {
+                    try { audioRecord.stop(); } catch (Exception ignored) {}
+                    try { audioRecord.release(); } catch (Exception ignored) {}
+                    audioRecord = null;
+                }
+                try { Thread.sleep(Math.min(2000, 300L * restarts)); }
+                catch (InterruptedException ie) { break; }
+            }
         }
+        audioState = "mati";
     }
 
     // ---------- auto-rotate: portrait <-> landscape (mis. Mobile Legends) ----------
@@ -563,7 +603,15 @@ public class MirrorService extends Service {
                 out.flush();
                 c.ws = true;
                 c.socket.setSoTimeout(0);
+                // Satu viewer saja: tab baru menggantikan tab lama dengan
+                // bersih, daripada dua tab rebutan frame/keyframe.
+                for (Client old : clients) {
+                    onClientGone(old, "diganti viewer baru");
+                    old.close();
+                }
+                clients.clear();
                 clients.add(c);
+                c.startWriter();
                 viewerCount = clients.size();
                 Log.i(TAG, "viewer connected, total " + viewerCount);
                 if (lastVideoConfigMsg != null) c.send(lastVideoConfigMsg);
@@ -576,10 +624,19 @@ public class MirrorService extends Service {
         } catch (Exception e) {
             lastError = "client: " + e;
             Log.w(TAG, "client handler error", e);
+            onClientGone(c, "error: " + e.getMessage());
             clients.remove(c);
             viewerCount = clients.size();
             c.close();
         }
+    }
+
+    private void onClientGone(Client c, String reason) {
+        if (!c.ws || c.goneRecorded) return;
+        c.goneRecorded = true;
+        disconnectCount++;
+        lastDisconnect = reason;
+        Log.i(TAG, "viewer gone: " + reason + " (total putus " + disconnectCount + ")");
     }
 
 
@@ -710,13 +767,20 @@ public class MirrorService extends Service {
             if (opcode == 8) { c.sendFrame(0x8, payload); break; } // close echo
             if (opcode == 9) { c.sendFrame(0xA, payload); continue; } // ping->pong
             if (opcode == 1) {
+                c.lastSeenMs = System.currentTimeMillis();
                 String text = new String(payload, StandardCharsets.UTF_8);
+                if (text.contains("\"ping\"")) {
+                    c.enqueue(0x1, "{\"pong\":1}".getBytes(StandardCharsets.UTF_8));
+                    continue;
+                }
+                if (text.contains("\"keyframe\"")) { requestSyncFrame(); continue; }
                 int q = jsonInt(text, "quality", quality);
                 int f = jsonInt(text, "fps", fps);
                 if (q != quality || f != fps) reconfigure(q, f);
                 else requestSyncFrame();
             }
         }
+        onClientGone(c, "viewer menutup koneksi");
         clients.remove(c);
         viewerCount = clients.size();
         c.close();
@@ -749,12 +813,7 @@ public class MirrorService extends Service {
 
     private void broadcast(byte[] msg) {
         if (msg.length > 0 && msg[0] == 2) framesSent++;
-        for (Client c : clients) {
-            if (!c.send(msg)) {
-                clients.remove(c);
-                viewerCount = clients.size();
-            }
-        }
+        for (Client c : clients) c.send(msg); // enqueue saja, tidak memblokir encoder
     }
 
     private byte[] jsonMsg(int type, String json) {
@@ -786,12 +845,75 @@ public class MirrorService extends Service {
     private class Client {
         final Socket socket;
         boolean ws = false;
+        boolean goneRecorded = false;
+        volatile long lastSeenMs = System.currentTimeMillis();
         private OutputStream out;
+        private volatile boolean closed = false;
+        // Antrean kirim terbatas + thread writer sendiri: viewer lambat
+        // tidak memblokir thread video/audio dan tidak diputus; frame video
+        // untuk viewer lambat dibuang, koneksi tetap hidup.
+        private final java.util.ArrayDeque<Object[]> queue = new java.util.ArrayDeque<>();
+        private static final int QUEUE_MAX = 160; // ~2 detik video+audio
         Client(Socket s) { socket = s; }
 
-        synchronized boolean send(byte[] msg) { return sendFrame(0x2, msg); }
+        boolean send(byte[] msg) { return enqueue(0x2, msg); }
 
-        synchronized boolean sendFrame(int opcode, byte[] payload) {
+        boolean enqueue(int opcode, byte[] payload) {
+            if (closed) return false;
+            synchronized (queue) {
+                if (queue.size() >= QUEUE_MAX) {
+                    boolean isVideo = opcode == 0x2 && payload.length > 0 && payload[0] == 2;
+                    if (isVideo) { droppedSlow++; return true; }
+                    // Config/audio: buang frame video tertua buat tempat.
+                    java.util.Iterator<Object[]> it = queue.iterator();
+                    boolean freed = false;
+                    while (it.hasNext()) {
+                        Object[] f = it.next();
+                        byte[] pl = (byte[]) f[1];
+                        if ((Integer) f[0] == 0x2 && pl.length > 0 && pl[0] == 2) {
+                            it.remove(); droppedSlow++; freed = true; break;
+                        }
+                    }
+                    if (!freed) { droppedSlow++; return true; }
+                }
+                queue.addLast(new Object[]{opcode, payload});
+                queue.notify();
+            }
+            return true;
+        }
+
+        void startWriter() {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    long lastPing = System.currentTimeMillis();
+                    while (!closed) {
+                        Object[] frame;
+                        synchronized (queue) {
+                            while (queue.isEmpty() && !closed) {
+                                try { queue.wait(1000); }
+                                catch (InterruptedException e) { return; }
+                                // Keepalive: ping WS tiap 5 detik (browser
+                                // membalas pong otomatis di level protokol).
+                                if (System.currentTimeMillis() - lastPing > 5000) {
+                                    lastPing = System.currentTimeMillis();
+                                    if (!writeFrame(0x9, new byte[0])) return;
+                                }
+                            }
+                            if (closed) return;
+                            frame = queue.pollFirst();
+                        }
+                        if (frame != null
+                                && !writeFrame((Integer) frame[0], (byte[]) frame[1])) return;
+                    }
+                }
+            }, "sanka-writer").start();
+        }
+
+        // Hanya dipanggil thread writer (dan close echo sebelum writer jalan
+        // tidak ada lagi: semua lewat antrean).
+        boolean sendFrame(int opcode, byte[] payload) { return enqueue(opcode, payload); }
+
+        private boolean writeFrame(int opcode, byte[] payload) {
             try {
                 if (out == null) out = socket.getOutputStream();
                 ByteArrayOutputStream head = new ByteArrayOutputStream();
@@ -804,10 +926,7 @@ public class MirrorService extends Service {
                     head.write((len >> 8) & 0xFF);
                     head.write(len & 0xFF);
                 } else {
-                    // WAJIB long: shift int >= 32 di Java di-mod 32, jadi
-                    // (len >> 56) pada int menghasilkan byte sampah dan Chrome
-                    // memutus koneksi. Keyframe 720p hampir selalu > 64KB,
-                    // inilah bug "putus, menyambung ulang" di v1.0.0.
+                    // WAJIB long: shift int >= 32 di Java di-mod 32 (bug v1.0.0).
                     head.write(127);
                     long llen = len;
                     for (int i = 7; i >= 0; i--) head.write((int) ((llen >> (8 * i)) & 0xFF));
@@ -817,12 +936,17 @@ public class MirrorService extends Service {
                 out.flush();
                 return true;
             } catch (IOException e) {
+                onClientGone(this, "kirim gagal: " + e.getMessage());
+                clients.remove(this);
+                viewerCount = clients.size();
                 close();
                 return false;
             }
         }
 
         void close() {
+            closed = true;
+            synchronized (queue) { queue.notifyAll(); }
             try { socket.close(); } catch (Exception ignored) {}
         }
     }
@@ -921,15 +1045,11 @@ public class MirrorService extends Service {
             try { serverSocket.close(); } catch (Exception ignored) {}
             serverSocket = null;
         }
+        audioRunning = false;
         if (audioRecord != null) {
             try { audioRecord.stop(); } catch (Exception ignored) {}
             audioRecord.release();
             audioRecord = null;
-        }
-        if (audioEncoder != null) {
-            try { audioEncoder.stop(); } catch (Exception ignored) {}
-            audioEncoder.release();
-            audioEncoder = null;
         }
         if (virtualDisplay != null) {
             virtualDisplay.release();

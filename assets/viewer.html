@@ -45,16 +45,17 @@
 <!-- Decoder H.264 software Broadway.js (WASM), cara yang sama dengan ws-scrcpy.
      Jalan di HTTP lokal biasa di Chrome maupun Safari: tidak butuh secure
      context (WebCodecs) dan tidak butuh MSE. Lisensi: LICENSE-broadway.txt -->
-<script src="Decoder.js?v=103"></script>
-<script src="YUVCanvas.js?v=103"></script>
-<script src="Player.js?v=103"></script>
+<script src="Decoder.js?v=104"></script>
+<script src="YUVCanvas.js?v=104"></script>
+<script src="Player.js?v=104"></script>
 <script>
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 const statsEl = document.getElementById('stats');
 const errEl = document.getElementById('err');
 const diagEl = document.getElementById('diag');
 
 let ws = null;
+let reconnectDelay = 500, pingTimer = null;
 let reconnects = 0, lastMsgAt = 0, lastClose = '';
 let vCfg = null, aCfg = null;
 let spsPps = null;              // Annex B SPS+PPS dari avcC, ditempel sebelum keyframe
@@ -65,7 +66,7 @@ let lastStats = performance.now(), lastDecodeErr = '';
 let curW = 0, curH = 0;
 
 // ---------- Broadway player (decode di worker, render YUV WebGL) ----------
-const player = new Player({ useWorker: true, workerFile: 'Decoder.js?v=103', webgl: 'auto' });
+const player = new Player({ useWorker: true, workerFile: 'Decoder.js?v=104', webgl: 'auto' });
 document.getElementById('wrap').appendChild(player.canvas);
 player.onPictureDecoded = function (buffer, width, height) {
   renderedTotal++; framesWindow++;
@@ -160,58 +161,75 @@ function onVideoFrame(key, payload) {
   catch (e) { lastDecodeErr = 'decode: ' + e.message; }
 }
 
-// ---------- Audio AAC: bungkus ADTS, decode WebAudio, jadwalkan berurutan ----------
+// ---------- Audio PCM mentah: jadwalkan AudioBuffer, jitter buffer ----------
+// Aplikasi mengirim PCM 48kHz stereo 16-bit, chunk 20ms. Tanpa AAC dan
+// tanpa decodeAudioData per batch kecil (penyebab suara patah-patah dulu):
+// chunk langsung jadi AudioBuffer dan dijadwalkan berurutan dengan cushion
+// 280ms; resync hanya kalau underrun atau drift kebesaran.
 let audioCtx = null, soundOn = false, nextAudioTime = 0;
-let audioBatch = [], audioDecoded = 0, audioErrors = 0;
-const SR_INDEX = { 96000:0, 88200:1, 64000:2, 48000:3, 44100:4, 32000:5,
-                   24000:6, 22050:7, 16000:8, 12000:9, 11025:10, 8000:11 };
-function adtsFrame(payload) {
-  const srIdx = aCfg ? (SR_INDEX[aCfg.sampleRate] ?? 3) : 3;
-  const ch = aCfg ? aCfg.channels : 2;
-  const len = 7 + payload.length;
-  const out = new Uint8Array(len);
-  out[0] = 0xFF; out[1] = 0xF1;                    // sync, MPEG-4, no CRC
-  out[2] = (1 << 6) | (srIdx << 2) | ((ch >> 2) & 1); // profile LC (2-1=1)
-  out[3] = ((ch & 3) << 6) | ((len >> 11) & 3);
-  out[4] = (len >> 3) & 0xFF;
-  out[5] = ((len & 7) << 5) | 0x1F;
-  out[6] = 0xFC;
-  out.set(payload, 7);
-  return out;
-}
-function flushAudio() {
-  if (!audioBatch.length || !audioCtx || !soundOn) { audioBatch = []; return; }
-  let total = 0;
-  for (const f of audioBatch) total += f.length;
-  const joined = new Uint8Array(total);
-  let p = 0;
-  for (const f of audioBatch) { joined.set(f, p); p += f.length; }
-  audioBatch = [];
-  const ok = buf => {
-    audioDecoded++;
-    const src = audioCtx.createBufferSource();
-    src.buffer = buf;
-    src.connect(audioCtx.destination);
-    const now = audioCtx.currentTime;
-    if (nextAudioTime < now + 0.05 || nextAudioTime > now + 0.6) {
-      nextAudioTime = now + 0.08; // lompat ke dekat live edge
-    }
-    src.start(nextAudioTime);
-    nextAudioTime += buf.duration;
-  };
-  const bad = e => { audioErrors++; lastDecodeErr = 'audio: ' + (e && e.message || e); };
-  try {
-    const promise = audioCtx.decodeAudioData(joined.buffer.slice(0), ok, bad);
-    if (promise && promise.catch) promise.catch(bad);
-  } catch (e) { bad(e); }
-}
-setInterval(flushAudio, 90);
+let audioUnderruns = 0, audioResyncs = 0, audioScheduled = 0;
+let audioRmsDb = -90, lastAudioAt = 0, lastNonSilentAt = 0, audioStartedAt = 0;
+const AUDIO_CUSHION = 0.28;
 
 function onAudioFrame(payload) {
   recvAudio++;
-  if (!soundOn || !audioCtx) return;
-  audioBatch.push(adtsFrame(payload.slice()));
-  if (audioBatch.length >= 6) flushAudio();
+  lastAudioAt = performance.now();
+  // RMS dari PCM, juga saat suara belum diaktifkan: buat diagnostik
+  // "stream senyap dari HP" (game/app opt-out) vs tidak ada stream.
+  const frames = Math.floor(payload.length / 4);
+  if (frames > 0) {
+    const view = new DataView(payload.buffer, payload.byteOffset, frames * 4);
+    let sumSq = 0;
+    for (let i = 0; i < frames * 2; i++) {
+      const v = view.getInt16(i * 2, true) / 32768;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / (frames * 2));
+    const db = rms < 0.00003 ? -90 : Math.round(20 * Math.log10(rms));
+    audioRmsDb = Math.max(db, audioRmsDb - 3); // decay pelan biar terbaca
+    if (db > -60) lastNonSilentAt = performance.now();
+  }
+  if (!soundOn || !audioCtx || frames === 0) return;
+  const sr = (aCfg && aCfg.sampleRate) || 48000;
+  const buf = audioCtx.createBuffer(2, frames, sr);
+  const view = new DataView(payload.buffer, payload.byteOffset, frames * 4);
+  const left = buf.getChannelData(0), right = buf.getChannelData(1);
+  for (let i = 0; i < frames; i++) {
+    left[i] = view.getInt16(i * 4, true) / 32768;
+    right[i] = view.getInt16(i * 4 + 2, true) / 32768;
+  }
+  const now = audioCtx.currentTime;
+  if (nextAudioTime < now + 0.03) {
+    // Underrun (atau baru mulai): bangun cushion lagi, jangan kejar live-edge
+    // tiap chunk — itu yang bikin celah-celah kecil terus-menerus.
+    if (audioScheduled > 0) audioUnderruns++;
+    nextAudioTime = now + AUDIO_CUSHION;
+  } else if (nextAudioTime > now + 0.9) {
+    audioResyncs++; // drift kebesaran (tab lama diam): lompat sekali
+    nextAudioTime = now + AUDIO_CUSHION;
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioCtx.destination);
+  src.start(nextAudioTime);
+  nextAudioTime += buf.duration;
+  audioScheduled++;
+}
+
+function audioHint() {
+  const now = performance.now();
+  if (recvAudio === 0) {
+    return (audioStartedAt && now - audioStartedAt > 4000)
+      ? ' | TIDAK ADA frame audio dari HP' : '';
+  }
+  if (now - lastAudioAt > 3000) return ' | frame audio berhenti dari HP';
+  if (lastNonSilentAt && now - lastNonSilentAt > 4000) {
+    return ' | audio senyap dari HP (kemungkinan game/app memblokir capture)';
+  }
+  if (!lastNonSilentAt && audioStartedAt && now - audioStartedAt > 4000) {
+    return ' | audio senyap dari HP (kemungkinan game/app memblokir capture)';
+  }
+  return '';
 }
 
 // ---------- WebSocket ----------
@@ -219,8 +237,17 @@ function connect() {
   ws = new WebSocket('ws://' + location.host + '/ws');
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
+    reconnectDelay = 500;
     statsEl.textContent = 'tersambung, menunggu gambar…';
+    try { ws.send(JSON.stringify({ keyframe: 1 })); } catch (e) {}
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => {
+      if (ws && ws.readyState === 1) {
+        try { ws.send(JSON.stringify({ ping: 1 })); } catch (e) {}
+      }
+    }, 5000);
     needKey = true;
+    if (!audioStartedAt) audioStartedAt = performance.now();
     if (reconnects > 0) errEl.textContent = 'sambungan pulih setelah ' + reconnects +
       'x putus (terakhir: ' + lastClose + ')';
   };
@@ -232,11 +259,14 @@ function connect() {
     statsEl.textContent = 'putus, menyambung ulang…';
     errEl.textContent = 'WS putus #' + reconnects + ': ' + lastClose +
       ' | pesan terakhir: ' + ago + ' | frame tampil: ' + renderedTotal;
-    setTimeout(connect, 1500);
+    clearInterval(pingTimer);
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(5000, reconnectDelay * 2); // backoff 0,5->5 dtk
   };
   ws.onerror = () => { errEl.textContent = 'WS error'; try { ws.close(); } catch(e){} };
   ws.onmessage = ev => {
     lastMsgAt = performance.now();
+    if (typeof ev.data === 'string') return; // pong keepalive
     const data = new Uint8Array(ev.data);
     bytesWindow += data.length;
     const type = data[0];
@@ -272,7 +302,11 @@ setInterval(() => {
     ' | terima V' + recvVideo + ' A' + recvAudio +
     ' | tampil ' + renderedTotal + ' | buang ' + dropped +
     ' | antre ' + Math.max(0, sentToDecoder - renderedTotal) +
-    ' | audio ok ' + audioDecoded + ' err ' + audioErrors +
+    ' | audio PCM ' + ((aCfg && aCfg.sampleRate) || 48000) + 'Hz' +
+    ' buffer ' + (audioCtx && soundOn
+      ? Math.max(0, Math.round((nextAudioTime - audioCtx.currentTime) * 1000)) : 0) + 'ms' +
+    ' underrun ' + audioUnderruns + ' resync ' + audioResyncs +
+    ' level ' + audioRmsDb + 'dB' + audioHint() +
     (lastDecodeErr ? ' | error: ' + lastDecodeErr : '');
 }, 1000);
 
@@ -295,7 +329,7 @@ document.getElementById('sound').addEventListener('click', function() {
     }
     audioCtx.resume();
     nextAudioTime = 0;
-    audioBatch = [];
+    audioScheduled = 0;
   }
   this.textContent = soundOn ? 'Suara ON' : 'Aktifkan Suara';
   this.classList.toggle('on', soundOn);

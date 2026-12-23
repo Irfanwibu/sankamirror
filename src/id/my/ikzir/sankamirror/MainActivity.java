@@ -197,6 +197,13 @@ public class MainActivity extends Activity {
                     + "Viewer tersambung: " + MirrorService.getViewerCount()
                     + " | Encoder: " + MirrorService.getEncoderState()
                     + " | Frame terkirim: " + MirrorService.getFramesSent()
+                    + "\nAudio: " + MirrorService.getAudioState()
+                    + " | level " + MirrorService.getAudioRmsDb() + " dB"
+                    + " | chunk " + MirrorService.getAudioChunks()
+                    + "\nViewer putus: " + MirrorService.getDisconnectCount() + "x"
+                    + (MirrorService.getLastDisconnect().isEmpty() ? ""
+                        : " (" + MirrorService.getLastDisconnect() + ")")
+                    + " | frame dibuang (viewer lambat): " + MirrorService.getDroppedSlow()
                     + (err.isEmpty() ? "" : "\nError terakhir: " + err));
             urlText.setText(MirrorService.getUrl());
         } else {
