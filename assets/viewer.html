@@ -35,6 +35,7 @@
   <button id="sound">Aktifkan Suara</button>
   <button id="full">Fullscreen</button>
   <span id="stats">menyambung…</span>
+  <span id="err" style="font-size:13px;color:#ff6b6b;width:100%;text-align:center"></span>
 </header>
 <div id="wrap"><canvas id="screen" width="720" height="1280"></canvas></div>
 <div id="msg" hidden></div>
@@ -44,6 +45,8 @@ const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const statsEl = document.getElementById('stats');
 const msgEl = document.getElementById('msg');
+const errEl = document.getElementById('err');
+let reconnects = 0, lastMsgAt = 0, lastClose = '';
 
 if (!('VideoDecoder' in window)) {
   msgEl.hidden = false;
@@ -54,7 +57,7 @@ if (!('VideoDecoder' in window)) {
 let ws = null;
 let videoDecoder = null, audioDecoder = null;
 let audioCtx = null, nextAudioTime = 0, soundOn = false;
-let frames = 0, bytes = 0, lastStats = performance.now(), gotKey = false;
+let frames = 0, totalFrames = 0, bytes = 0, lastStats = performance.now(), gotKey = false;
 
 function b64ToBytes(b64) {
   const bin = atob(b64);
@@ -72,17 +75,17 @@ function setupVideo(cfg) {
     output: frame => {
       ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
       frame.close();
-      frames++;
+      frames++; totalFrames++;
     },
-    error: e => { console.error('video', e); statsEl.textContent = 'error video: ' + e.message; }
+    error: e => { console.error('video', e); errEl.textContent = 'error video: ' + e.message; }
   });
-  videoDecoder.configure({
+  try { videoDecoder.configure({
     codec: cfg.codec,
     codedWidth: cfg.width,
     codedHeight: cfg.height,
     description: b64ToBytes(cfg.description),
     optimizeForLatency: true
-  });
+  }); } catch(e) { errEl.textContent = 'configure video gagal: ' + e.message; }
 }
 
 function setupAudio(cfg) {
@@ -109,7 +112,7 @@ function setupAudio(cfg) {
       src.start(nextAudioTime);
       nextAudioTime += buf.duration;
     },
-    error: e => console.error('audio', e)
+    error: e => { console.error('audio', e); errEl.textContent = 'error audio: ' + e.message; }
   });
   audioDecoder.configure({
     codec: cfg.codec,
@@ -122,13 +125,24 @@ function setupAudio(cfg) {
 function connect() {
   ws = new WebSocket('ws://' + location.host + '/ws');
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { statsEl.textContent = 'tersambung, menunggu gambar…'; };
-  ws.onclose = () => {
+  ws.onopen = () => {
+    statsEl.textContent = 'tersambung, menunggu gambar…';
+    if (reconnects > 0) errEl.textContent = 'sambungan pulih setelah ' + reconnects +
+      'x putus (terakhir: ' + lastClose + ')';
+  };
+  ws.onclose = ev => {
+    reconnects++;
+    lastClose = 'kode ' + ev.code + (ev.reason ? ' "' + ev.reason + '"' : '') +
+      (ev.wasClean ? ' bersih' : ' tidak bersih');
+    const ago = lastMsgAt ? Math.round((performance.now() - lastMsgAt) / 1000) + ' dtk lalu' : 'belum pernah';
     statsEl.textContent = 'putus, menyambung ulang…';
+    errEl.textContent = 'WS putus #' + reconnects + ': ' + lastClose +
+      ' | pesan terakhir: ' + ago + ' | total frame tampil: ' + totalFrames;
     setTimeout(connect, 1500);
   };
-  ws.onerror = () => { try { ws.close(); } catch(e){} };
+  ws.onerror = () => { errEl.textContent = 'WS error (detail di console Chrome)'; try { ws.close(); } catch(e){} };
   ws.onmessage = ev => {
+    lastMsgAt = performance.now();
     const data = new Uint8Array(ev.data);
     bytes += data.length;
     const type = data[0];
@@ -146,9 +160,11 @@ function connect() {
         gotKey = true;
         // Buang frame kalau decoder antre terlalu banyak (jaga delay tetap rendah).
         if (videoDecoder.decodeQueueSize > 4 && !key) return;
-        videoDecoder.decode(new EncodedVideoChunk({
-          type: key ? 'key' : 'delta', timestamp: ts, data: payload
-        }));
+        try {
+          videoDecoder.decode(new EncodedVideoChunk({
+            type: key ? 'key' : 'delta', timestamp: ts, data: payload
+          }));
+        } catch(e) { errEl.textContent = 'decode video gagal: ' + e.message; }
       } else if (type === 4 && audioDecoder && audioDecoder.state === 'configured') {
         if (audioDecoder.decodeQueueSize > 20) return;
         audioDecoder.decode(new EncodedAudioChunk({

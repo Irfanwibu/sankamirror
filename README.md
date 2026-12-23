@@ -33,6 +33,9 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
   suaranya tidak masuk tapi aplikasi lain masuk, itu aturan aplikasinya.
 - **Layar hitam** di sebagian aplikasi (Netflix, perbankan, DRM) juga aturan Android.
 - 1080p 60fps butuh bandwidth hotspot besar; kalau patah-patah turun ke 720p 30fps.
+- Selama mirror jalan, Android menahan notifikasi melayang (heads-up) demi
+  privasi screen-sharing — notifikasi lain tetap masuk ke panel, dan kembali
+  normal setelah mirror berhenti. Aplikasi ini tidak menyentuh DND.
 - Viewer butuh Chrome (WebCodecs). Safari belum mendukung decode H.264 WebCodecs
   sebaik Chrome; halaman akan menampilkan pesan kalau tidak didukung.
 
@@ -45,4 +48,7 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 - Min Android 10 (API 29), tanpa root.
 - Build: `./build.sh` (javac + d8 + aapt2, tanpa Gradle), APK ditandatangani debug key.
 
+Versi 1.0.1 — perbaikan bug WebSocket (header panjang frame >64KB rusak,
+viewer putus-menyambung ulang terus), notifikasi mirror dibuat terlihat,
+status viewer/encoder di aplikasi, detail error di halaman web. 2026-12-23.
 Versi 1.0.0 — dibuat buat Iky, 2026-12-23.

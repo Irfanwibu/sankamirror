@@ -60,8 +60,16 @@ public class MirrorService extends Service {
 
     private static volatile boolean running = false;
     private static volatile String url = "";
+    private static volatile int viewerCount = 0;
+    private static volatile long framesSent = 0;
+    private static volatile String encoderState = "mati";
+    private static volatile String lastError = "";
     public static boolean isRunning() { return running; }
     public static String getUrl() { return url; }
+    public static int getViewerCount() { return viewerCount; }
+    public static long getFramesSent() { return framesSent; }
+    public static String getEncoderState() { return encoderState; }
+    public static String getLastError() { return lastError; }
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -104,6 +112,7 @@ public class MirrorService extends Service {
             try {
                 startMirror(resultCode, data);
             } catch (Exception e) {
+                lastError = "start: " + e;
                 Log.e(TAG, "start failed", e);
                 stopEverything();
                 stopSelf();
@@ -161,6 +170,7 @@ public class MirrorService extends Service {
 
         running = true;
         url = "http://" + localIp() + ":" + PORT;
+        encoderState = "jalan " + encW + "x" + encH + "@" + fps;
         Log.i(TAG, "mirroring at " + url + " " + encW + "x" + encH + "@" + fps);
     }
 
@@ -240,8 +250,11 @@ public class MirrorService extends Service {
                     }
                 }
                 if (configChanged && sps != null && pps != null) {
-                    lastVideoConfigMsg = buildVideoConfigMsg(sps, pps);
-                    broadcast(lastVideoConfigMsg);
+                    byte[] cfg = buildVideoConfigMsg(sps, pps);
+                    if (!java.util.Arrays.equals(cfg, lastVideoConfigMsg)) {
+                        lastVideoConfigMsg = cfg;
+                        broadcast(lastVideoConfigMsg);
+                    }
                 }
                 if (avcc.size() > 0) {
                     broadcast(frameMsg(2, key ? 1 : 0, info.presentationTimeUs, avcc.toByteArray()));
@@ -418,6 +431,7 @@ public class MirrorService extends Service {
                         requestSyncFrame();
                         Log.i(TAG, "reconfigured " + encW + "x" + encH + "@" + fps);
                     } catch (Exception e) {
+                        lastError = "reconfigure: " + e;
                         Log.e(TAG, "reconfigure failed", e);
                     }
                 }
@@ -459,6 +473,7 @@ public class MirrorService extends Service {
 
     private void handleClient(Client c) {
         try {
+            c.socket.setSoTimeout(10_000);
             InputStream in = c.socket.getInputStream();
             String headers = readHeaders(in);
             if (headers == null) { c.close(); return; }
@@ -472,7 +487,10 @@ public class MirrorService extends Service {
                 out.write(resp.getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 c.ws = true;
+                c.socket.setSoTimeout(0);
                 clients.add(c);
+                viewerCount = clients.size();
+                Log.i(TAG, "viewer connected, total " + viewerCount);
                 if (lastVideoConfigMsg != null) c.send(lastVideoConfigMsg);
                 if (lastAudioConfigMsg != null) c.send(lastAudioConfigMsg);
                 requestSyncFrame();
@@ -489,7 +507,10 @@ public class MirrorService extends Service {
                 c.close();
             }
         } catch (Exception e) {
+            lastError = "client: " + e;
+            Log.w(TAG, "client handler error", e);
             clients.remove(c);
+            viewerCount = clients.size();
             c.close();
         }
     }
@@ -539,10 +560,19 @@ public class MirrorService extends Service {
             int opcode = b0 & 0x0F;
             boolean masked = (b1 & 0x80) != 0;
             long len = b1 & 0x7F;
-            if (len == 126) len = (in.read() << 8) | in.read();
-            else if (len == 127) {
+            if (len == 126) {
+                int hi = in.read(), lo = in.read();
+                if (hi == -1 || lo == -1) break;
+                len = (hi << 8) | lo;
+            } else if (len == 127) {
                 len = 0;
-                for (int i = 0; i < 8; i++) len = (len << 8) | in.read();
+                boolean eof = false;
+                for (int i = 0; i < 8; i++) {
+                    int bb = in.read();
+                    if (bb == -1) { eof = true; break; }
+                    len = (len << 8) | bb;
+                }
+                if (eof) break;
             }
             byte[] mask = new byte[4];
             if (masked) readFully(in, mask, 4);
@@ -552,7 +582,7 @@ public class MirrorService extends Service {
             if (masked) {
                 for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
             }
-            if (opcode == 8) break; // close
+            if (opcode == 8) { c.sendFrame(0x8, payload); break; } // close echo
             if (opcode == 9) { c.sendFrame(0xA, payload); continue; } // ping->pong
             if (opcode == 1) {
                 String text = new String(payload, StandardCharsets.UTF_8);
@@ -563,6 +593,7 @@ public class MirrorService extends Service {
             }
         }
         clients.remove(c);
+        viewerCount = clients.size();
         c.close();
     }
 
@@ -592,8 +623,12 @@ public class MirrorService extends Service {
     }
 
     private void broadcast(byte[] msg) {
+        if (msg.length > 0 && msg[0] == 2) framesSent++;
         for (Client c : clients) {
-            if (!c.send(msg)) clients.remove(c);
+            if (!c.send(msg)) {
+                clients.remove(c);
+                viewerCount = clients.size();
+            }
         }
     }
 
@@ -644,8 +679,13 @@ public class MirrorService extends Service {
                     head.write((len >> 8) & 0xFF);
                     head.write(len & 0xFF);
                 } else {
+                    // WAJIB long: shift int >= 32 di Java di-mod 32, jadi
+                    // (len >> 56) pada int menghasilkan byte sampah dan Chrome
+                    // memutus koneksi. Keyframe 720p hampir selalu > 64KB,
+                    // inilah bug "putus, menyambung ulang" di v1.0.0.
                     head.write(127);
-                    for (int i = 7; i >= 0; i--) head.write((int) ((len >> (8 * i)) & 0xFF));
+                    long llen = len;
+                    for (int i = 7; i >= 0; i--) head.write((int) ((llen >> (8 * i)) & 0xFF));
                 }
                 out.write(head.toByteArray());
                 out.write(payload);
@@ -700,10 +740,16 @@ public class MirrorService extends Service {
 
     private void createChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel("mirror",
-                    "SankaMirror", NotificationManager.IMPORTANCE_LOW);
+            // IMPORTANCE_DEFAULT: LOW membuat ikon status bar disembunyikan
+            // sistem. Aplikasi ini tidak pernah menyentuh DND/mode senyap.
+            NotificationChannel ch = new NotificationChannel("mirror2",
+                    "SankaMirror", NotificationManager.IMPORTANCE_DEFAULT);
+            ch.setSound(null, null);
+            ch.enableVibration(false);
+            ch.setShowBadge(false);
             NotificationManager nm = (NotificationManager)
                     getSystemService(Context.NOTIFICATION_SERVICE);
+            nm.deleteNotificationChannel("mirror");
             nm.createNotificationChannel(ch);
         }
     }
@@ -717,7 +763,7 @@ public class MirrorService extends Service {
         PendingIntent stopPi = PendingIntent.getService(this, 1, stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(this, "mirror")
+                ? new Notification.Builder(this, "mirror2")
                 : new Notification.Builder(this);
         return b.setContentTitle("SankaMirror jalan")
                 .setContentText("Mirror layar aktif di jaringan lokal")
@@ -725,6 +771,9 @@ public class MirrorService extends Service {
                 .setContentIntent(pi)
                 .addAction(android.R.drawable.ic_media_pause, "STOP", stopPi)
                 .setOngoing(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setShowWhen(false)
                 .build();
     }
 
@@ -733,6 +782,8 @@ public class MirrorService extends Service {
         running = false;
         encoding = false;
         url = "";
+        viewerCount = 0;
+        encoderState = "mati";
         for (Client c : clients) c.close();
         clients.clear();
         if (serverSocket != null) {

@@ -192,7 +192,12 @@ public class MainActivity extends Activity {
         boolean running = MirrorService.isRunning();
         toggleButton.setText(running ? "STOP MIRROR" : "MULAI MIRROR");
         if (running) {
-            statusText.setText("Mirror jalan. Buka alamat ini di Chrome Mac:");
+            String err = MirrorService.getLastError();
+            statusText.setText("Mirror jalan. Buka alamat ini di Chrome Mac:\n"
+                    + "Viewer tersambung: " + MirrorService.getViewerCount()
+                    + " | Encoder: " + MirrorService.getEncoderState()
+                    + " | Frame terkirim: " + MirrorService.getFramesSent()
+                    + (err.isEmpty() ? "" : "\nError terakhir: " + err));
             urlText.setText(MirrorService.getUrl());
         } else {
             statusText.setText("Mirror mati.");
