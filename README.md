@@ -20,10 +20,10 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 1. Nyalakan hotspot HP, sambungkan Mac ke hotspot itu.
 2. Di aplikasi pilih kualitas (720p 30fps paling aman buat hotspot), tekan **MULAI MIRROR**.
 3. Izinkan perekaman layar — Android mewajibkan izin ini setiap kali mulai, tidak bisa dihilangkan.
-4. Aplikasi menampilkan alamat seperti `http://192.168.43.1:8080`. Buka alamat itu di **Chrome** Mac.
+4. Aplikasi menampilkan alamat seperti `http://192.168.43.1:8080`. Buka alamat itu di **Chrome atau Safari** Mac.
 5. Di halaman web tekan **Aktifkan Suara** (browser mewajibkan klik sebelum audio jalan).
-6. Buat TikTok LIVE Studio: tambah sumber Window Capture, pilih jendela Chrome SankaMirror.
-   Suara masuk lewat audio desktop Chrome, aktifkan di mixer LIVE Studio.
+6. Buat TikTok LIVE Studio: tambah sumber Window Capture, pilih jendela browser SankaMirror.
+   Suara masuk lewat audio desktop browser, aktifkan di mixer LIVE Studio.
 7. Stop dari aplikasi atau tombol STOP di notifikasi.
 
 ## Catatan jujur
@@ -38,20 +38,31 @@ APK: https://github.com/Irfanwibu/sankamirror/raw/main/SankaMirror.apk
 - Selama mirror jalan, Android menahan notifikasi melayang (heads-up) demi
   privasi screen-sharing — notifikasi lain tetap masuk ke panel, dan kembali
   normal setelah mirror berhenti. Aplikasi ini tidak menyentuh DND.
-- Viewer jalan di Chrome (dan browser MSE lain). Di alamat HTTP lokal WebCodecs
-  tidak tersedia (butuh secure context), jadi viewer otomatis memakai MSE;
-  WebCodecs dipakai hanya kalau halaman dibuka lewat HTTPS/localhost.
+- Viewer memakai decoder H.264 software Broadway.js (WebAssembly), cara yang
+  sama dengan ws-scrcpy. Jalan di alamat HTTP lokal biasa di Chrome maupun
+  Safari — tidak butuh HTTPS/secure context dan tidak butuh MSE. Konsekuensinya
+  decode memakai CPU Mac: 720p30 aman, 1080p60 bisa berat di Mac Intel lama.
+- Kalau habis update aplikasi tampilannya masih versi lama, tutup tab viewer
+  lalu buka lagi alamatnya (halaman disajikan no-store, tapi tab lama yang
+  masih terbuka tetap menjalankan kode lama).
 
 ## Teknis
 
 - Android native (Java), MediaProjection + MediaCodec H.264 hardware encode,
   AudioPlaybackCapture + AAC 128 kbps.
-- Server HTTP/WebSocket tertanam di aplikasi (port 8080). Viewer: MSE dengan
-  muxer fMP4 di halaman (jalan di HTTP lokal), atau WebCodecs
-  `optimizeForLatency` kalau secure context.
+- Server HTTP/WebSocket tertanam di aplikasi (port 8080), menyajikan viewer +
+  decoder Broadway.js dari assets (tanpa CDN, jalan offline di jaringan lokal).
+  Encoder dipaksa profil H.264 Baseline supaya decoder software sanggup.
+  Broadway.js: BSD-3-Clause + Apache-2.0 (assets/LICENSE-broadway.txt),
+  YUVCanvas: MIT (header di file). Audio AAC dibungkus ADTS dan di-decode
+  WebAudio di halaman.
 - Min Android 10 (API 29), tanpa root.
 - Build: `./build.sh` (javac + d8 + aapt2, tanpa Gradle), APK ditandatangani debug key.
 
+Versi 1.0.3 — viewer ganti decoder software Broadway.js (WASM, jalur ws-scrcpy)
+supaya gambar tampil di HTTP lokal di Chrome maupun Safari; MSE/WebCodecs
+dihapus. Encoder Baseline, halaman no-store + versi tampil di diagnostik,
+audio ADTS+WebAudio. 2026-12-23.
 Versi 1.0.2 — auto-rotate portrait/landscape; perbaikan layar hitam: WebCodecs tidak tersedia di HTTP lokal
 (bukan secure context) sehingga viewer sekarang memakai MSE; diagnostik
 terima/tampil selalu tampil di halaman web. 2026-12-23.

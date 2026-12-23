@@ -59,6 +59,7 @@ public class MirrorService extends Service {
     public static final String EXTRA_QUALITY = "quality";
     public static final String EXTRA_FPS = "fps";
     private static final int PORT = 8080;
+    static final String VERSION = "1.0.3";
     private static final int NOTIF_ID = 42;
 
     private static volatile boolean running = false;
@@ -208,12 +209,28 @@ public class MirrorService extends Service {
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateFor(quality, fps));
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        // Baseline: decoder software di browser (Broadway.js, jalur ws-scrcpy)
+        // paling aman di baseline; tanpa B-frame juga, delay tetap rendah.
+        format.setInteger(MediaFormat.KEY_PROFILE,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
         if (Build.VERSION.SDK_INT >= 30) {
             format.setInteger("low-latency", 1);
         }
         format.setInteger("priority", 0);
         videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        videoEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        try {
+            videoEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        } catch (Exception e) {
+            // Encoder menolak Baseline di resolusi ini: coba tanpa paksaan profil
+            // daripada mirror gagal total. Profil asli tampil di diagnostik web
+            // (avc1.42xx = Baseline; selain itu decoder software bisa hitam).
+            Log.w(TAG, "baseline configure failed, retry default profile", e);
+            try { videoEncoder.release(); } catch (Exception ignored) {}
+            format.setInteger(MediaFormat.KEY_PROFILE,
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+            videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            videoEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        }
         Surface surface = videoEncoder.createInputSurface();
         videoEncoder.start();
         return surface;
@@ -293,7 +310,7 @@ public class MirrorService extends Service {
                 sps.length > 1 ? sps[1] : 0x64,
                 sps.length > 2 ? sps[2] : 0,
                 sps.length > 3 ? sps[3] : 0x28);
-        String json = "{\"codec\":\"" + codec + "\",\"width\":" + encW
+        String json = "{\"version\":\"" + VERSION + "\",\"codec\":\"" + codec + "\",\"width\":" + encW
                 + ",\"height\":" + encH + ",\"description\":\""
                 + Base64.encodeToString(avcC.toByteArray(), Base64.NO_WRAP) + "\"}";
         return jsonMsg(1, json);
@@ -554,15 +571,7 @@ public class MirrorService extends Service {
                 requestSyncFrame();
                 wsReadLoop(c, in);
             } else {
-                OutputStream out = c.socket.getOutputStream();
-                byte[] body = viewerHtml.getBytes(StandardCharsets.UTF_8);
-                String resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                        + "Content-Length: " + body.length + "\r\n"
-                        + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
-                out.write(resp.getBytes(StandardCharsets.UTF_8));
-                out.write(body);
-                out.flush();
-                c.close();
+                serveHttp(c, headers);
             }
         } catch (Exception e) {
             lastError = "client: " + e;
@@ -570,6 +579,64 @@ public class MirrorService extends Service {
             clients.remove(c);
             viewerCount = clients.size();
             c.close();
+        }
+    }
+
+
+    // Viewer + decoder Broadway.js disajikan dari assets aplikasi, selalu
+    // no-store supaya browser tidak pernah menjalankan halaman versi lama.
+    private void serveHttp(Client c, String headers) throws IOException {
+        String path = "/";
+        String firstLine = headers.split("\r\n")[0];
+        String[] parts = firstLine.split(" ");
+        if (parts.length >= 2) path = parts[1];
+        int q = path.indexOf('?');
+        if (q >= 0) path = path.substring(0, q);
+        String asset;
+        String mime;
+        if (path.equals("/") || path.equals("/index.html") || path.equals("/viewer.html")) {
+            asset = "viewer.html"; mime = "text/html; charset=utf-8";
+        } else if (path.equals("/Decoder.js") || path.equals("/Player.js")
+                || path.equals("/YUVCanvas.js")) {
+            asset = path.substring(1); mime = "text/javascript; charset=utf-8";
+        } else if (path.equals("/avc.wasm")) {
+            asset = "avc.wasm"; mime = "application/wasm";
+        } else if (path.equals("/LICENSE-broadway.txt")) {
+            asset = "LICENSE-broadway.txt"; mime = "text/plain; charset=utf-8";
+        } else {
+            OutputStream out = c.socket.getOutputStream();
+            byte[] body = "tidak ada".getBytes(StandardCharsets.UTF_8);
+            String resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+                    + "Content-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.UTF_8));
+            out.write(body);
+            out.flush();
+            c.close();
+            return;
+        }
+        byte[] body = readAssetBytes(asset);
+        OutputStream out = c.socket.getOutputStream();
+        String resp = "HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+                + "Pragma: no-cache\r\nExpires: 0\r\nConnection: close\r\n\r\n";
+        out.write(resp.getBytes(StandardCharsets.UTF_8));
+        out.write(body);
+        out.flush();
+        c.close();
+    }
+
+    private byte[] readAssetBytes(String name) {
+        try {
+            InputStream in = getAssets().open(name);
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] tmp = new byte[16384];
+            int r;
+            while ((r = in.read(tmp)) > 0) buf.write(tmp, 0, r);
+            in.close();
+            return buf.toByteArray();
+        } catch (IOException e) {
+            return new byte[0];
         }
     }
 

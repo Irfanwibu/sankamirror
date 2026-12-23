@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
 <title>SankaMirror</title>
 <style>
   * { box-sizing: border-box; }
@@ -15,8 +16,8 @@
                    border-radius:8px; padding:8px 12px; font-size:15px; cursor:pointer; }
   button.on { background:#ff8fab; color:#14101a; font-weight:700; }
   #stats { font-size:13px; color:#ffb454; min-width:190px; text-align:center; }
-  #wrap { flex:1; display:flex; align-items:center; justify-content:center; width:100%; padding:8px; }
-  canvas, video { max-width:100%; max-height:calc(100vh - 90px); background:#000; border-radius:6px; }
+  #wrap { flex:1; display:flex; align-items:center; justify-content:center; width:100%; padding:8px; background:#0c0e14; }
+  #wrap canvas { max-width:100%; max-height:calc(100vh - 110px); background:#000; border-radius:6px; }
   #diag { font-size:12px; color:#9aa3c0; width:100%; text-align:center; padding:0 8px 6px; }
   #err { font-size:13px; color:#ff6b6b; width:100%; text-align:center; }
 </style>
@@ -39,149 +40,42 @@
   <span id="err"></span>
   <span id="diag"></span>
 </header>
-<div id="wrap">
-  <canvas id="screen" width="720" height="1280" hidden></canvas>
-  <video id="vid" autoplay muted playsinline></video>
-</div>
+<div id="wrap"></div>
 
+<!-- Decoder H.264 software Broadway.js (WASM), cara yang sama dengan ws-scrcpy.
+     Jalan di HTTP lokal biasa di Chrome maupun Safari: tidak butuh secure
+     context (WebCodecs) dan tidak butuh MSE. Lisensi: LICENSE-broadway.txt -->
+<script src="Decoder.js?v=103"></script>
+<script src="YUVCanvas.js?v=103"></script>
+<script src="Player.js?v=103"></script>
 <script>
-/*MUXER-BEGIN*/
-// ---- Minimal fMP4 muxer (pure JS, no DOM) untuk jalur MSE ----
-// Input video: sample AVCC (length-prefixed NAL, sama seperti yang dikirim aplikasi),
-// avcC record dari config. Input audio: frame AAC raw + AudioSpecificConfig.
-function u32be(n){return new Uint8Array([(n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255]);}
-function u16be(n){return new Uint8Array([(n>>8)&255,n&255]);}
-function u64be(n){const hi=Math.floor(n/4294967296),lo=n>>>0;return cat(u32be(hi),u32be(lo));}
-function ascii(s){const o=new Uint8Array(s.length);for(let i=0;i<s.length;i++)o[i]=s.charCodeAt(i);return o;}
-function cat(){let len=0;for(const a of arguments)len+=a.length;const o=new Uint8Array(len);let p=0;
-  for(const a of arguments){o.set(a,p);p+=a.length;}return o;}
-function box(type,payload){return cat(u32be(8+payload.length),ascii(type),payload);}
-function fullBox(type,version,flags,payload){
-  return box(type,cat(new Uint8Array([version,(flags>>16)&255,(flags>>8)&255,flags&255]),payload));}
-
-function ftypBox(){return box('ftyp',cat(ascii('isom'),u32be(0x200),
-  ascii('isom'),ascii('iso6'),ascii('avc1'),ascii('mp41')));}
-
-function mvhdBox(timescale){return fullBox('mvhd',0,0,cat(
-  u32be(0),u32be(0),u32be(timescale),u32be(0),          // creation, modification, timescale, duration
-  u32be(0x00010000),u16be(0x0100),u16be(0),             // rate, volume, reserved
-  u32be(0),u32be(0),                                    // reserved
-  u32be(0x00010000),u32be(0),u32be(0),                  // matrix
-  u32be(0),u32be(0x00010000),u32be(0),
-  u32be(0),u32be(0),u32be(0x40000000),
-  new Uint8Array(24),u32be(3)));}                       // predefined, next track id
-
-function tkhdBox(trackId,width,height){return fullBox('tkhd',0,7,cat(
-  u32be(0),u32be(0),u32be(trackId),u32be(0),u32be(0),   // times, id, reserved, duration
-  u32be(0),u32be(0),u16be(0),u16be(0),u16be(0),u16be(0),// reserved, layer, alt group, volume, reserved
-  u32be(0x00010000),u32be(0),u32be(0),
-  u32be(0),u32be(0x00010000),u32be(0),
-  u32be(0),u32be(0),u32be(0x40000000),
-  u32be(Math.round(width*65536)),u32be(Math.round(height*65536))));}
-
-function mdhdBox(timescale){return fullBox('mdhd',0,0,cat(
-  u32be(0),u32be(0),u32be(timescale),u32be(0),u16be(0x55c4),u16be(0)));} // lang 'und'
-
-function hdlrBox(type,name){return fullBox('hdlr',0,0,cat(
-  u32be(0),ascii(type),u32be(0),u32be(0),u32be(0),ascii(name),new Uint8Array([0])));}
-
-function dinfBox(){return box('dinf',fullBox('dref',0,0,cat(u32be(1),
-  fullBox('url ',0,1,new Uint8Array(0)))));}
-
-function emptyStbl(sampleEntry){return box('stbl',cat(
-  fullBox('stsd',0,0,cat(u32be(1),sampleEntry)),
-  fullBox('stts',0,0,u32be(0)),
-  fullBox('stsc',0,0,u32be(0)),
-  fullBox('stsz',0,0,cat(u32be(0),u32be(0))),
-  fullBox('stco',0,0,u32be(0))));}
-
-function avc1Entry(width,height,avcC){
-  const compressor=new Uint8Array(32);
-  return box('avc1',cat(
-    new Uint8Array(6),u16be(1),                          // reserved, data reference index
-    u16be(0),u16be(0),u32be(0),u32be(0),u32be(0),        // version/revision/vendor/temporal/spatial
-    u16be(width),u16be(height),
-    u32be(0x00480000),u32be(0x00480000),                 // 72 dpi
-    u32be(0),u16be(1),                                   // reserved, frame count
-    compressor,
-    u16be(0x0018),new Uint8Array([0xff,0xff]),           // depth, pre-defined
-    box('avcC',avcC)));}
-function esdsBox(asc){
-  const dcd=cat(new Uint8Array([0x04,13,0x40,0x15]),new Uint8Array([0,0,0]),
-    u32be(128000),u32be(128000));
-  const dsi=cat(new Uint8Array([0x05,asc.length]),asc);
-  const sl=new Uint8Array([0x06,1,0x02]);
-  const es=cat(new Uint8Array([0x03,3+dcd.length+dsi.length+sl.length]),
-    u16be(2),new Uint8Array([0]),dcd,dsi,sl);
-  return fullBox('esds',0,0,es);}
-function mp4aEntry(channels,sampleRate,asc){
-  return box('mp4a',cat(
-    new Uint8Array(6),u16be(1),
-    u32be(0),u32be(0),                                   // reserved
-    u16be(channels),u16be(16),u16be(0),u16be(0),         // channels, sample size, predef, reserved
-    u32be(sampleRate*65536),
-    esdsBox(asc)));}
-
-function trakBox(trackId,timescale,width,height,handlerType,handlerName,mediaHeader,sampleEntry){
-  return box('trak',cat(
-    tkhdBox(trackId,width,height),
-    box('mdia',cat(
-      mdhdBox(timescale),
-      hdlrBox(handlerType,handlerName),
-      box('minf',cat(mediaHeader,dinfBox(),emptyStbl(sampleEntry)))))));}
-function trexBox(trackId){return fullBox('trex',0,0,cat(
-  u32be(trackId),u32be(1),u32be(0),u32be(0),u32be(0)));}
-
-function videoInitSegment(width,height,avcC){
-  const timescale=90000;
-  return cat(ftypBox(),box('moov',cat(
-    mvhdBox(timescale),
-    trakBox(1,timescale,width,height,'vide','VideoHandler',
-      fullBox('vmhd',0,1,cat(u16be(0),u16be(0),u16be(0),u16be(0))),
-      avc1Entry(width,height,avcC)),
-    box('mvex',trexBox(1)))));}
-function audioInitSegment(channels,sampleRate,asc){
-  return cat(ftypBox(),box('moov',cat(
-    mvhdBox(sampleRate),
-    trakBox(2,sampleRate,0,0,'soun','SoundHandler',
-      fullBox('smhd',0,0,cat(u16be(0),u16be(0))),
-      mp4aEntry(channels,sampleRate,asc)),
-    box('mvex',trexBox(2)))));}
-
-// Satu fragment berisi satu sample. decodeTimeTicks & durationTicks dalam timescale track.
-function fragment(trackId,seq,decodeTimeTicks,durationTicks,sampleData,isKey){
-  const mfhd=fullBox('mfhd',0,0,u32be(seq));
-  const tfhd=fullBox('tfhd',0,0x020000,u32be(trackId)); // default-base-is-moof
-  const tfdt=fullBox('tfdt',1,0,u64be(decodeTimeTicks));
-  const flags=isKey?0x02400000:0x01410000;
-  // trun: data-offset + sample-duration + sample-size + sample-flags
-  const trunPayloadLen=4+4+12;
-  const moofLen=8+mfhd.length+8+tfhd.length+tfdt.length+(8+4+trunPayloadLen);
-  const trun=fullBox('trun',0,0x000701,cat(
-    u32be(1),u32be(moofLen+8),                           // sample count, data offset (ke mdat payload)
-    u32be(durationTicks),u32be(sampleData.length),u32be(flags)));
-  const moof=box('moof',cat(mfhd,box('traf',cat(tfhd,tfdt,trun))));
-  return cat(moof,box('mdat',sampleData));
-}
-/*MUXER-END*/
-
-const canvas = document.getElementById('screen');
-const vid = document.getElementById('vid');
-const ctx = canvas.getContext('2d');
+const APP_VERSION = '1.0.3';
 const statsEl = document.getElementById('stats');
 const errEl = document.getElementById('err');
 const diagEl = document.getElementById('diag');
-// WebCodecs hanya ada di secure context (HTTPS/localhost). Halaman ini dibuka lewat
-// http://<ip-hp>:8080 di jaringan lokal, jadi VideoDecoder biasanya TIDAK tersedia
-// dan jalur MSE (MediaSource) yang dipakai. WebCodecs tetap dipakai kalau secure.
-const useWebCodecs = ('VideoDecoder' in window);
-let reconnects = 0, lastMsgAt = 0, lastClose = '';
 
 let ws = null;
-let videoDecoder = null, audioDecoder = null;
-let audioCtx = null, nextAudioTime = 0, soundOn = false;
-let frames = 0, bytes = 0, lastStats = performance.now(), gotKey = false;
-let recvVideo = 0, recvAudio = 0, renderedTotal = 0, lastDecodeErr = '';
+let reconnects = 0, lastMsgAt = 0, lastClose = '';
+let vCfg = null, aCfg = null;
+let spsPps = null;              // Annex B SPS+PPS dari avcC, ditempel sebelum keyframe
+let needKey = true;             // buang frame non-key sampai keyframe datang
+let recvVideo = 0, recvAudio = 0, renderedTotal = 0, dropped = 0;
+let sentToDecoder = 0, framesWindow = 0, bytesWindow = 0;
+let lastStats = performance.now(), lastDecodeErr = '';
+let curW = 0, curH = 0;
+
+// ---------- Broadway player (decode di worker, render YUV WebGL) ----------
+const player = new Player({ useWorker: true, workerFile: 'Decoder.js?v=103', webgl: 'auto' });
+document.getElementById('wrap').appendChild(player.canvas);
+player.onPictureDecoded = function (buffer, width, height) {
+  renderedTotal++; framesWindow++;
+  curW = width; curH = height;
+};
+if (player.worker) {
+  player.worker.addEventListener('error', function (e) {
+    lastDecodeErr = 'worker decoder: ' + (e.message || 'error');
+  });
+}
 
 function b64ToBytes(b64) {
   const bin = atob(b64);
@@ -190,183 +84,143 @@ function b64ToBytes(b64) {
   return out;
 }
 
-// ---------- Jalur MSE ----------
-let mediaSource = null, vBuf = null, aBuf = null;
-let vCfg = null, aCfg = null, epochUs = null, seqV = 0, seqA = 0;
-let pendingVideo = null, lastDurUs = 33333, mseReady = false, mseGen = 0;
-let lastVTicks = -1, lastATicks = -1;
-const appendQueues = new Map();
-
-function queueAppend(buf, data) {
-  if (!buf) return;
-  let q = appendQueues.get(buf);
-  if (!q) { q = []; appendQueues.set(buf, q); }
-  q.push(data);
-  pumpAppend(buf);
-}
-function pumpAppend(buf) {
-  const q = appendQueues.get(buf);
-  if (!q || buf.updating || q.length === 0) return;
-  // Jaga antrean tetap pendek: buang fragment lama non-key kalau menumpuk.
-  try { buf.appendBuffer(q.shift()); }
-  catch (e) { lastDecodeErr = 'MSE append: ' + e.message; }
-}
-function watchBuf(buf) {
-  buf.addEventListener('updateend', () => pumpAppend(buf));
-  buf.addEventListener('error', () => { lastDecodeErr = 'SourceBuffer error'; });
-}
-
-function resetMse() {
-  mseGen++;
-  const gen = mseGen;
-  appendQueues.clear();
-  vBuf = null; aBuf = null; epochUs = null; pendingVideo = null; gotKey = false;
-  lastVTicks = -1; lastATicks = -1;
-  mediaSource = new MediaSource();
-  vid.src = URL.createObjectURL(mediaSource);
-  mediaSource.addEventListener('sourceopen', () => {
-    if (gen !== mseGen) return;
-    try {
-      if (vCfg) {
-        vBuf = mediaSource.addSourceBuffer('video/mp4; codecs="' + vCfg.codec + '"');
-        watchBuf(vBuf);
-        queueAppend(vBuf, videoInitSegment(vCfg.width, vCfg.height, b64ToBytes(vCfg.description)));
-      }
-      if (aCfg) {
-        aBuf = mediaSource.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
-        watchBuf(aBuf);
-        queueAppend(aBuf, audioInitSegment(aCfg.channels, aCfg.sampleRate, b64ToBytes(aCfg.description)));
-      }
-      mseReady = true;
-    } catch (e) { lastDecodeErr = 'MSE setup: ' + e.message; }
-  });
-}
-
-function mseVideoSample(key, ts, payload) {
-  if (!vBuf) return;
-  if (epochUs === null) {
-    if (!key) return;
-    epochUs = ts; gotKey = true;
+// avcC -> Annex B SPS/PPS (start code 00 00 00 01 tiap NAL).
+function annexBFromAvcC(avcC) {
+  const parts = [];
+  let p = 5;
+  const numSps = avcC[p++] & 0x1F;
+  for (let i = 0; i < numSps; i++) {
+    const len = (avcC[p] << 8) | avcC[p + 1]; p += 2;
+    parts.push(avcC.subarray(p, p + len)); p += len;
   }
-  const sample = { key, ts, data: payload.slice() };
-  if (pendingVideo) {
-    const dur = ts - pendingVideo.ts;
-    if (dur > 0 && dur < 1000000) lastDurUs = dur;
-    appendVideoFragment(pendingVideo, lastDurUs);
+  const numPps = avcC[p++];
+  for (let i = 0; i < numPps; i++) {
+    const len = (avcC[p] << 8) | avcC[p + 1]; p += 2;
+    parts.push(avcC.subarray(p, p + len)); p += len;
   }
-  pendingVideo = sample;
+  return joinAnnexB(parts);
 }
-function appendVideoFragment(s, durUs) {
-  let decodeTicks = Math.round((s.ts - epochUs) * 90 / 1000);
-  if (decodeTicks <= lastVTicks) decodeTicks = lastVTicks + 1;
-  lastVTicks = decodeTicks;
-  const durTicks = Math.max(1, Math.round(durUs * 90 / 1000));
-  queueAppend(vBuf, fragment(1, ++seqV, decodeTicks, durTicks, s.data, s.key));
-}
-setInterval(() => {  // flush frame terakhir kalau stream berhenti sesaat
-  if (pendingVideo && performance.now() - lastMsgAt > 250) {
-    appendVideoFragment(pendingVideo, lastDurUs);
-    pendingVideo = null;
+function joinAnnexB(nals) {
+  let total = 0;
+  for (const n of nals) total += 4 + n.length;
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const n of nals) {
+    out[p++] = 0; out[p++] = 0; out[p++] = 0; out[p++] = 1;
+    out.set(n, p); p += n.length;
   }
-}, 200);
-
-function mseAudioSample(ts, payload) {
-  if (!aBuf || epochUs === null) return;
-  if (ts < epochUs) return;
-  let decodeTicks = Math.round((ts - epochUs) * aCfg.sampleRate / 1e6);
-  if (decodeTicks <= lastATicks) decodeTicks = lastATicks + 1;
-  lastATicks = decodeTicks;
-  queueAppend(aBuf, fragment(2, ++seqA, decodeTicks, 1024, payload.slice(), true));
+  return out;
 }
-
-// Kejar live edge + buang buffer lama.
-setInterval(() => {
-  if (useWebCodecs || !vid.buffered || vid.buffered.length === 0) return;
-  try {
-    const end = vid.buffered.end(vid.buffered.length - 1);
-    const lag = end - vid.currentTime;
-    if (vid.paused) vid.play().catch(() => {});
-    if (lag > 1.5) vid.currentTime = Math.max(0, end - 0.4);
-    else vid.playbackRate = lag > 0.7 ? 1.1 : 1.0;
-    if (vid.currentTime > 20 && vBuf && !vBuf.updating &&
-        (appendQueues.get(vBuf) || []).length === 0) {
-      vBuf.remove(0, vid.currentTime - 10);
-    }
-  } catch (e) {}
-}, 500);
-
-// ---------- Jalur WebCodecs (kalau secure context) ----------
-function setupVideoWebCodecs(cfg) {
-  if (videoDecoder) { try { videoDecoder.close(); } catch(e){} }
-  gotKey = false;
-  canvas.width = cfg.width; canvas.height = cfg.height;
-  videoDecoder = new VideoDecoder({
-    output: frame => {
-      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-      frame.close();
-      frames++; renderedTotal++;
-    },
-    error: e => { lastDecodeErr = 'video: ' + e.message; }
-  });
-  try { videoDecoder.configure({
-    codec: cfg.codec, codedWidth: cfg.width, codedHeight: cfg.height,
-    description: b64ToBytes(cfg.description), optimizeForLatency: true
-  }); } catch(e) { lastDecodeErr = 'configure video: ' + e.message; }
-}
-function setupAudioWebCodecs(cfg) {
-  if (!('AudioDecoder' in window)) return;
-  if (audioDecoder) { try { audioDecoder.close(); } catch(e){} }
-  audioDecoder = new AudioDecoder({
-    output: data => {
-      if (!soundOn || !audioCtx) { data.close(); return; }
-      const ch = data.numberOfChannels, n = data.numberOfFrames;
-      const buf = audioCtx.createBuffer(ch, n, data.sampleRate);
-      for (let c = 0; c < ch; c++) {
-        const plane = new Float32Array(n);
-        data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
-        buf.copyToChannel(plane, c);
-      }
-      data.close();
-      const src = audioCtx.createBufferSource();
-      src.buffer = buf;
-      src.connect(audioCtx.destination);
-      const now = audioCtx.currentTime;
-      if (nextAudioTime < now + 0.03 || nextAudioTime > now + 0.4) nextAudioTime = now + 0.03;
-      src.start(nextAudioTime);
-      nextAudioTime += buf.duration;
-    },
-    error: e => { lastDecodeErr = 'audio: ' + e.message; }
-  });
-  audioDecoder.configure({
-    codec: cfg.codec, sampleRate: cfg.sampleRate,
-    numberOfChannels: cfg.channels, description: b64ToBytes(cfg.description)
-  });
-}
-
-if (useWebCodecs) { canvas.hidden = false; vid.hidden = true; }
-else if (!('MediaSource' in window)) {
-  errEl.textContent = 'Browser ini tidak mendukung MSE maupun WebCodecs. Pakai Chrome terbaru.';
+// Payload aplikasi: AVCC length-prefixed. Broadway mau Annex B.
+function avccToAnnexB(payload) {
+  const nals = [];
+  let p = 0;
+  while (p + 4 <= payload.length) {
+    const len = (payload[p] << 24) | (payload[p + 1] << 16) |
+                (payload[p + 2] << 8) | payload[p + 3];
+    p += 4;
+    if (len <= 0 || p + len > payload.length) break;
+    nals.push(payload.subarray(p, p + len));
+    p += len;
+  }
+  return nals.length ? joinAnnexB(nals) : null;
 }
 
 function onVideoConfig(cfg) {
   const changed = !vCfg || vCfg.width !== cfg.width || vCfg.height !== cfg.height ||
-                  vCfg.codec !== cfg.codec || vCfg.description !== cfg.description;
+                  vCfg.description !== cfg.description;
   vCfg = cfg;
-  if (useWebCodecs) { if (changed) setupVideoWebCodecs(cfg); }
-  else if (changed) resetMse();
+  if (changed) {
+    try { spsPps = annexBFromAvcC(b64ToBytes(cfg.description)); }
+    catch (e) { lastDecodeErr = 'avcC: ' + e.message; spsPps = null; }
+    needKey = true; // resolusi/orientasi berubah: tunggu keyframe bersih
+  }
 }
-function onAudioConfig(cfg) {
-  const changed = !aCfg || aCfg.description !== cfg.description;
-  aCfg = cfg;
-  if (useWebCodecs) { if (changed) setupAudioWebCodecs(cfg); }
-  else if (changed && vCfg && !aBuf) resetMse();
+function onAudioConfig(cfg) { aCfg = cfg; }
+
+function onVideoFrame(key, payload) {
+  recvVideo++;
+  if (needKey && !key) { dropped++; return; }
+  // Antrean decoder menumpuk (CPU tidak kejar): buang sampai keyframe berikut
+  // supaya delay tidak makin panjang.
+  if (!key && sentToDecoder - renderedTotal > 6) {
+    dropped++; needKey = true; return;
+  }
+  const annexB = avccToAnnexB(payload);
+  if (!annexB) { lastDecodeErr = 'payload video rusak'; return; }
+  let data = annexB;
+  if (key && spsPps) {
+    data = new Uint8Array(spsPps.length + annexB.length);
+    data.set(spsPps, 0);
+    data.set(annexB, spsPps.length);
+  }
+  needKey = false;
+  sentToDecoder++;
+  try { player.decode(data); }
+  catch (e) { lastDecodeErr = 'decode: ' + e.message; }
 }
 
+// ---------- Audio AAC: bungkus ADTS, decode WebAudio, jadwalkan berurutan ----------
+let audioCtx = null, soundOn = false, nextAudioTime = 0;
+let audioBatch = [], audioDecoded = 0, audioErrors = 0;
+const SR_INDEX = { 96000:0, 88200:1, 64000:2, 48000:3, 44100:4, 32000:5,
+                   24000:6, 22050:7, 16000:8, 12000:9, 11025:10, 8000:11 };
+function adtsFrame(payload) {
+  const srIdx = aCfg ? (SR_INDEX[aCfg.sampleRate] ?? 3) : 3;
+  const ch = aCfg ? aCfg.channels : 2;
+  const len = 7 + payload.length;
+  const out = new Uint8Array(len);
+  out[0] = 0xFF; out[1] = 0xF1;                    // sync, MPEG-4, no CRC
+  out[2] = (1 << 6) | (srIdx << 2) | ((ch >> 2) & 1); // profile LC (2-1=1)
+  out[3] = ((ch & 3) << 6) | ((len >> 11) & 3);
+  out[4] = (len >> 3) & 0xFF;
+  out[5] = ((len & 7) << 5) | 0x1F;
+  out[6] = 0xFC;
+  out.set(payload, 7);
+  return out;
+}
+function flushAudio() {
+  if (!audioBatch.length || !audioCtx || !soundOn) { audioBatch = []; return; }
+  let total = 0;
+  for (const f of audioBatch) total += f.length;
+  const joined = new Uint8Array(total);
+  let p = 0;
+  for (const f of audioBatch) { joined.set(f, p); p += f.length; }
+  audioBatch = [];
+  const ok = buf => {
+    audioDecoded++;
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    if (nextAudioTime < now + 0.05 || nextAudioTime > now + 0.6) {
+      nextAudioTime = now + 0.08; // lompat ke dekat live edge
+    }
+    src.start(nextAudioTime);
+    nextAudioTime += buf.duration;
+  };
+  const bad = e => { audioErrors++; lastDecodeErr = 'audio: ' + (e && e.message || e); };
+  try {
+    const promise = audioCtx.decodeAudioData(joined.buffer.slice(0), ok, bad);
+    if (promise && promise.catch) promise.catch(bad);
+  } catch (e) { bad(e); }
+}
+setInterval(flushAudio, 90);
+
+function onAudioFrame(payload) {
+  recvAudio++;
+  if (!soundOn || !audioCtx) return;
+  audioBatch.push(adtsFrame(payload.slice()));
+  if (audioBatch.length >= 6) flushAudio();
+}
+
+// ---------- WebSocket ----------
 function connect() {
   ws = new WebSocket('ws://' + location.host + '/ws');
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     statsEl.textContent = 'tersambung, menunggu gambar…';
+    needKey = true;
     if (reconnects > 0) errEl.textContent = 'sambungan pulih setelah ' + reconnects +
       'x putus (terakhir: ' + lastClose + ')';
   };
@@ -380,50 +234,20 @@ function connect() {
       ' | pesan terakhir: ' + ago + ' | frame tampil: ' + renderedTotal;
     setTimeout(connect, 1500);
   };
-  ws.onerror = () => { errEl.textContent = 'WS error (detail di console Chrome)'; try { ws.close(); } catch(e){} };
+  ws.onerror = () => { errEl.textContent = 'WS error'; try { ws.close(); } catch(e){} };
   ws.onmessage = ev => {
     lastMsgAt = performance.now();
     const data = new Uint8Array(ev.data);
-    bytes += data.length;
+    bytesWindow += data.length;
     const type = data[0];
     if (type === 1) {
       onVideoConfig(JSON.parse(new TextDecoder().decode(data.subarray(1))));
     } else if (type === 3) {
       onAudioConfig(JSON.parse(new TextDecoder().decode(data.subarray(1))));
-    } else if (type === 2 || type === 4) {
-      const key = data[1] === 1;
-      const view = new DataView(ev.data);
-      const ts = Number(view.getBigInt64(2));
-      const payload = data.subarray(10);
-      if (type === 2) {
-        recvVideo++;
-        if (useWebCodecs) {
-          if (videoDecoder && videoDecoder.state === 'configured') {
-            if (!gotKey && !key) return;
-            gotKey = true;
-            if (videoDecoder.decodeQueueSize > 4 && !key) return;
-            try {
-              videoDecoder.decode(new EncodedVideoChunk({
-                type: key ? 'key' : 'delta', timestamp: ts, data: payload
-              }));
-            } catch(e) { lastDecodeErr = 'decode: ' + e.message; }
-          }
-        } else {
-          mseVideoSample(key, ts, payload);
-        }
-      } else {
-        recvAudio++;
-        if (useWebCodecs) {
-          if (audioDecoder && audioDecoder.state === 'configured' &&
-              audioDecoder.decodeQueueSize <= 20) {
-            audioDecoder.decode(new EncodedAudioChunk({
-              type: 'key', timestamp: ts, data: payload
-            }));
-          }
-        } else {
-          mseAudioSample(ts, payload);
-        }
-      }
+    } else if (type === 2) {
+      onVideoFrame(data[1] === 1, data.subarray(10));
+    } else if (type === 4) {
+      onAudioFrame(data.subarray(10));
     }
   };
 }
@@ -433,26 +257,22 @@ connect();
 setInterval(() => {
   const now = performance.now();
   const dt = (now - lastStats) / 1000;
-  const mbps = (bytes * 8 / dt / 1e6).toFixed(1);
-  let fpsNow = frames;
-  if (!useWebCodecs && vid.getVideoPlaybackQuality) {
-    const total = vid.getVideoPlaybackQuality().totalVideoFrames;
-    fpsNow = Math.round((total - renderedTotal) / dt);
-    renderedTotal = total;
-  }
-  const dims = vCfg ? vCfg.width + '×' + vCfg.height +
-    (vCfg.width > vCfg.height ? ' landscape' : ' portrait') : '-';
+  const mbps = (bytesWindow * 8 / dt / 1e6).toFixed(1);
+  const fpsNow = Math.round(framesWindow / dt);
+  const dims = curW ? curW + '×' + curH +
+    (curW > curH ? ' landscape' : ' portrait')
+    : (vCfg ? vCfg.width + '×' + vCfg.height + ' (belum tampil)' : '-');
   statsEl.textContent = fpsNow + ' fps • ' + mbps + ' Mbps • ' + dims;
-  frames = 0; bytes = 0; lastStats = now;
-  const state = useWebCodecs
-    ? 'decoder ' + (videoDecoder ? videoDecoder.state : 'belum')
-    : 'MSE ' + (mediaSource ? mediaSource.readyState : 'belum') +
-      ' bufV ' + (vBuf ? 'ada' : 'tidak') + ' bufA ' + (aBuf ? 'ada' : 'tidak') +
-      ' t=' + vid.currentTime.toFixed(1);
-  diagEl.textContent = 'mode ' + (useWebCodecs ? 'WebCodecs' : 'MSE') +
+  framesWindow = 0; bytesWindow = 0; lastStats = now;
+  diagEl.textContent = 'v' + APP_VERSION +
+    (vCfg && vCfg.version ? ' (aplikasi v' + vCfg.version + ')' : '') +
+    ' | mode Broadway-WASM' + (player.webgl ? '+WebGL' : ' (RGB)') +
     ' | secure=' + window.isSecureContext +
+    ' | codec ' + (vCfg ? vCfg.codec : '-') +
     ' | terima V' + recvVideo + ' A' + recvAudio +
-    ' | tampil ' + renderedTotal + ' | ' + state +
+    ' | tampil ' + renderedTotal + ' | buang ' + dropped +
+    ' | antre ' + Math.max(0, sentToDecoder - renderedTotal) +
+    ' | audio ok ' + audioDecoded + ' err ' + audioErrors +
     (lastDecodeErr ? ' | error: ' + lastDecodeErr : '');
 }, 1000);
 
@@ -469,13 +289,13 @@ document.getElementById('fps').addEventListener('change', sendSettings);
 
 document.getElementById('sound').addEventListener('click', function() {
   soundOn = !soundOn;
-  if (useWebCodecs) {
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  if (soundOn) {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    }
     audioCtx.resume();
     nextAudioTime = 0;
-  } else {
-    vid.muted = !soundOn;
-    vid.play().catch(() => {});
+    audioBatch = [];
   }
   this.textContent = soundOn ? 'Suara ON' : 'Aktifkan Suara';
   this.classList.toggle('on', soundOn);
